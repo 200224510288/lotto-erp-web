@@ -68,10 +68,32 @@ export interface StaffEntryPayload {
   actualClosingBalance: number;
 }
 
+export type ScanAuditCategory =
+  | "target"
+  | "ledger"
+  | "parcel_add"
+  | "parcel_remove"
+  | "parcel_tick"
+  | "staff";
+
+export interface ScanAuditLogEntry {
+  id: string;
+  timestamp: string;
+  userEmail: string;
+  category: ScanAuditCategory;
+  action: string;
+  staffName?: string;
+  field?: string;
+  previousValue?: string;
+  newValue?: string;
+  detail?: string;
+}
+
 export interface DailyScanClaim {
   date: string; // YYYY-MM-DD
   totalAgentClaim: number;
   staffEntries: StaffEntryPayload[];
+  auditLogs?: ScanAuditLogEntry[];
   updatedAt?: string;
   updatedBy?: string;
 }

@@ -1013,11 +1013,7 @@ ${selectedDate} දිනට අදාළව අනුමත ප්‍රති�
 • බෙදාහැරීමේ අලෙවි නියෝජිත: ${letterAgentName} (${letterAgentCode})
 • දිස්ත්‍රික්කය: ${letterDistrict}
 • අදාළ දිනය: ${selectedDate}
-${letterReason ? `• ඉදිරිපත් කරන හේතුව: ${letterReason}\n` : ""}${
-  proofSelectedAgents.size > 0
-    ? `• අමුණා ඇති සාක්ෂි ලේඛනය: නියෝජිතයින් ${proofSelectedAgents.size} දෙනෙකුගේ ආපසු එවුම් විස්තර ඇතුළත් කර ඇත.\n`
-    : ""
-}
+${letterReason ? `• ඉදිරිපත් කරන හේතුව: ${letterReason}\n` : ""}
 කරුණාකර අමුණා ඇති PDF ලේඛන සලකා බලා අවශ්‍ය නිර්දේශය ලබාදෙන මෙන් කාරුණිකව ඉල්ලා සිටිමි.
 
 ස්තූතියි,
@@ -1030,7 +1026,6 @@ ${letterAgentCode}`;
     letterAgentName,
     letterAgentCode,
     letterReason,
-    proofSelectedAgents,
   ]);
 
   const handleSendMailto = () => {
