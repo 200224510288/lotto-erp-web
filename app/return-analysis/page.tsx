@@ -42,6 +42,7 @@ import {
   saveReturnThresholds,
   ReturnThresholdConfig,
   findLotteryInfo,
+  isLotteryWaived,
 } from "../lib/returnThresholdConfig";
 import {
   singlishToSinhala,
@@ -161,8 +162,13 @@ export function extractFileReturnQuantity(cells: (string | number | boolean | nu
   return sum;
 }
 
-type SaleRow = { agentCode: string; qty: number; agentName?: string };
-type ReturnRow = { agentCode: string; qty: number };
+type SaleRow = {
+  agentCode: string;
+  qty: number;
+  agentName?: string;
+  fromN?: number;
+  toN?: number;
+};
 
 type AgentResultRow = {
   rank: number;
@@ -172,6 +178,21 @@ type AgentResultRow = {
   returnQty: number;
   actualSales: number;
   returnPct: number;
+  isUnassigned?: boolean;
+};
+
+type ParsedSalesFile = {
+  lottery: string | null;
+  fileName: string;
+  rows: SaleRow[];
+};
+
+type ParsedReturnFile = {
+  lottery: string | null;
+  fileName: string;
+  totalQty: number;
+  agentReturns: { agentCode: string; qty: number; agentName?: string }[];
+  unassignedReturns: { fromN: number; toN: number; qty: number }[];
 };
 
 function normalizeAgentCode(raw: unknown): string {
@@ -213,38 +234,75 @@ async function readSheet2D(file: File): Promise<(string | number | boolean | nul
 
 function parseSales(data2d: (string | number | boolean | null)[][]): SaleRow[] {
   const rows: SaleRow[] = [];
-  for (const r of data2d) {
-    if (!r || r.length === 0) continue;
-    const c0 = r[0];
-    const c1 = r[1];
-    const c4 = r[4];
-    if (isLikelyHeaderCell(c0) || isLikelyHeaderCell(c1)) continue;
-    const agentCode = normalizeAgentCode(c0);
-    const agentName = String(c1 ?? "").trim();
-    const qty = toNumber(c4);
-    if (!agentCode) continue;
-    if (!qty || qty <= 0) continue;
-    const upper = agentCode.toUpperCase();
-    if (upper === "NAME" || upper === "TOTAL") continue;
-    rows.push({ agentCode, qty, agentName: agentName || undefined });
-  }
-  return rows;
-}
+  let agentCol = 0;
+  let nameCol = 1;
+  let fromCol = 2;
+  let toCol = 3;
+  let qtyCol = 4;
+  let startRow = 0;
 
-function parseReturns(data2d: (string | number | boolean | null)[][]): ReturnRow[] {
-  const rows: ReturnRow[] = [];
-  for (const r of data2d) {
+  for (let rIdx = 0; rIdx < Math.min(15, data2d.length); rIdx++) {
+    const row = data2d[rIdx];
+    if (!row) continue;
+    let foundName = -1;
+    let foundAgent = -1;
+    let foundFrom = -1;
+    let foundTo = -1;
+    let foundQty = -1;
+    for (let c = 0; c < row.length; c++) {
+      const txt = String(row[c] ?? "").trim().toUpperCase();
+      if (txt === "AGENT CODE" || txt === "AGENTCODE" || txt === "DEALER") foundAgent = c;
+      else if (txt === "NAME" || txt === "AGENT NAME") foundName = c;
+      else if (txt === "FROM") foundFrom = c;
+      else if (txt === "TO") foundTo = c;
+      else if (txt === "QTY" || txt.startsWith("QTY")) foundQty = c;
+    }
+    if (foundQty !== -1 && (foundAgent !== -1 || foundName !== -1)) {
+      agentCol = foundAgent !== -1 ? foundAgent : foundName;
+      nameCol = foundName !== -1 && foundName !== agentCol ? foundName : agentCol + 1;
+      if (foundFrom !== -1) fromCol = foundFrom;
+      if (foundTo !== -1) toCol = foundTo;
+      qtyCol = foundQty;
+      startRow = rIdx + 1;
+      break;
+    }
+  }
+
+  for (let i = startRow; i < data2d.length; i++) {
+    const r = data2d[i];
     if (!r || r.length === 0) continue;
-    const c1 = r[1];
-    const c8 = r[8];
-    if (isLikelyHeaderCell(c1)) continue;
-    const agentCode = normalizeAgentCode(c1);
-    const qty = toNumber(c8);
-    if (!agentCode) continue;
-    if (!qty || qty <= 0) continue;
+    if (
+      r.some((c) => {
+        const u = String(c ?? "").trim().toUpperCase();
+        return u === "TOTAL" || u === "GRAND TOTAL" || u.startsWith("TOTAL ");
+      })
+    ) {
+      continue;
+    }
+
+    const cAgent = r[agentCol];
+    const cName = r[nameCol];
+    const cQty = r[qtyCol];
+    if (isLikelyHeaderCell(cAgent) || isLikelyHeaderCell(cName)) continue;
+    const agentCode = normalizeAgentCode(cAgent);
+    const agentName = String(cName ?? "").trim();
+    const qty = toNumber(cQty);
+    if (!agentCode || !qty || qty <= 0) continue;
     const upper = agentCode.toUpperCase();
     if (upper === "NAME" || upper === "TOTAL") continue;
-    rows.push({ agentCode, qty });
+
+    const fromDigits = String(r[fromCol] ?? "").replace(/\D/g, "");
+    const toDigits = String(r[toCol] ?? "").replace(/\D/g, "");
+    const fromN = fromDigits ? Number(fromDigits) : undefined;
+    const toN = toDigits ? Number(toDigits) : undefined;
+
+    rows.push({
+      agentCode,
+      qty,
+      agentName: agentName || undefined,
+      fromN: Number.isFinite(fromN) ? fromN : undefined,
+      toN: Number.isFinite(toN) ? toN : undefined,
+    });
   }
   return rows;
 }
@@ -303,6 +361,9 @@ export function toSinhalaReason(rawReason: string): string {
 
 /**
  * Detects which of the 9 official lotteries a return file or record corresponds to.
+ * When sheet content (`sheetData`) is provided, explicit lottery names inside the sheet
+ * take precedence over external gameId/fileName metadata (since ERP codes like JMO/SRM/DMO
+ * or JTH/STH/DTH may differ from the actual sheet header).
  */
 export function detectLotteryFromMetadata(meta: {
   gameName?: string;
@@ -310,6 +371,31 @@ export function detectLotteryFromMetadata(meta: {
   fileName?: string;
   sheetData?: (string | number | boolean | null)[][];
 }): string | null {
+  const matchFullLotteryName = (text: string): string | null => {
+    const upper = text.toUpperCase();
+    if (/JAYA[\s_\-]+SAMPATH/i.test(upper) || text.includes("ජය සම්පත")) return "ජය සම්පත";
+    if (/SUPIRI[\s_\-]+DHANA|DHANA[\s_\-]+SAMPATH|DEVELOPMENT[\s_\-]+FORTUNE/i.test(upper) || text.includes("සුපිරි ධන සම්පත")) return "සුපිරි ධන සම්පත";
+    if (/ADA[\s_\-]+KOTIP[AH]?T[H]?I|KOTIPATHI|KOTIPTHI|KOTIPATI/i.test(upper) || text.includes("අද කෝටිපති")) return "අද කෝටිපති";
+    if (/KOTI[\s_\-]+KAPRUKA|KAPRUKA/i.test(upper) || text.includes("කප්රුක")) return "කප්රුක";
+    if (/LAGNA[\s_\-]+WASANA|LAGNA[\s_\-]+VASANA|\bLAGNA\b/i.test(upper) || text.includes("ලග්න")) return "ලග්න";
+    if (/SHANIDA[\s_\-]+FORTUNE|SATURDAY[\s_\-]+FORTUNE|\bSHANIDA\b/i.test(upper) || text.includes("ශනිදා")) return "ශනිදා";
+    if (/SUPP?ER[\s_\-]*BALL/i.test(upper) || text.includes("සුපර් බෝල්")) return "සුපර් බෝල්";
+    if (/SASIRI|\bJAYODA\b/i.test(upper) || text.includes("සසිරි") || text.includes("ජයෝදා")) return "සසිරි";
+    if (/DHANA[\s_\-]+NIDHANAYA|DHANA[\s_\-]+NIDANA|\bWAA?SI\b|\bVAA?SI\b/i.test(upper) || text.includes("වාසි") || text.includes("ධන නිධානය")) return "වාසි";
+    return null;
+  };
+
+  // 1. If sheetData is present, check explicit full lottery names inside the sheet FIRST
+  if (meta.sheetData && meta.sheetData.length > 0) {
+    const sheetTop = meta.sheetData
+      .slice(0, 25)
+      .map((r) => (r || []).map((c) => String(c ?? "").trim()).join(" "))
+      .join(" ");
+    const fromSheetName = matchFullLotteryName(sheetTop);
+    if (fromSheetName) return fromSheetName;
+  }
+
+  // 2. Fallback to gameId / gameName / fileName
   const direct = toOfficialSinhalaLotteryName(meta.gameId || meta.gameName || meta.fileName || "");
   if (direct) return direct;
 
@@ -329,18 +415,10 @@ export function detectLotteryFromMetadata(meta: {
 
   const combined = candidates.join(" ").toUpperCase();
 
-  // 1. Full name / Sinhala name check (ordered deliberately)
-  if (/JAYA[\s_\-]+SAMPATH/i.test(combined) || combined.includes("ජය සම්පත")) return "ජය සම්පත";
-  if (/SUPIRI[\s_\-]+DHANA|DHANA[\s_\-]+SAMPATH|DEVELOPMENT[\s_\-]+FORTUNE/i.test(combined) || combined.includes("සුපිරි ධන සම්පත")) return "සුපිරි ධන සම්පත";
-  if (/ADA[\s_\-]+KOTIP[AH]?THI|KOTIPATHI|KOTIPTHI/i.test(combined) || combined.includes("අද කෝටිපති")) return "අද කෝටිපති";
-  if (/KOTI[\s_\-]+KAPRUKA|KAPRUKA/i.test(combined) || combined.includes("කප්රුක")) return "කප්රුක";
-  if (/LAGNA[\s_\-]+WASANA|LAGNA[\s_\-]+VASANA|\bLAGNA\b/i.test(combined) || combined.includes("ලග්න")) return "ලග්න";
-  if (/SHANIDA[\s_\-]+FORTUNE|\bSHANIDA\b/i.test(combined) || combined.includes("ශනිදා")) return "ශනිදා";
-  if (/SUPER[\s_\-]*BALL/i.test(combined) || combined.includes("සුපර් බෝල්")) return "සුපර් බෝල්";
-  if (/SASIRI|\bJAYODA\b/i.test(combined) || combined.includes("සසිරි") || combined.includes("ජයෝදා")) return "සසිරි";
-  if (/DHANA[\s_\-]+NIDHANAYA|DHANA[\s_\-]+NIDANA|\bWASI\b|\bVASI\b/i.test(combined) || combined.includes("වාසි") || combined.includes("ධන නිධානය")) return "වාසි";
+  const fromFull = matchFullLotteryName(combined);
+  if (fromFull) return fromFull;
 
-  // 2. Exact word / code token matching (to avoid matching substring inside English words like COLOMBO)
+  // 3. Exact word / code token matching
   const hasToken = (pattern: string) =>
     new RegExp(`(?:^|[^A-Z])(${pattern})(?:[^A-Z]|$)`, "i").test(combined);
 
@@ -365,6 +443,7 @@ export type DetailedReturnParseResult = {
   reason: string | null;
   totalQty: number;
   agentReturns: { agentCode: string; qty: number; agentName?: string }[];
+  unassignedReturns?: { fromN: number; toN: number; qty: number }[];
 };
 
 export function parseReturnSheetDetailed(
@@ -441,6 +520,8 @@ export function parseReturnSheetDetailed(
   // 2. Identify Column Layout for Agents and Quantities
   let headerRowIdx = -1;
   let agentColIdx = 1;
+  let fromColIdx = 2;
+  let toColIdx = 7;
   let qtyColIdx = 8;
   let nameColIdx = -1;
 
@@ -448,6 +529,8 @@ export function parseReturnSheetDetailed(
     const row = data2d[r];
     if (!row) continue;
     let foundAgent = -1;
+    let foundFrom = -1;
+    let foundTo = -1;
     let foundQty = -1;
     let foundName = -1;
 
@@ -455,26 +538,31 @@ export function parseReturnSheetDetailed(
       const txt = String(row[c] ?? "").trim().toUpperCase();
       if (txt === "AGENT CODE" || txt === "AGENTCODE" || txt === "AGENT NO" || txt === "DEALER") {
         foundAgent = c;
-      }
-      if (txt === "NAME" || txt === "AGENT NAME") {
+      } else if (txt === "NAME" || txt === "AGENT NAME") {
         foundName = c;
-      }
-      if (txt === "QTY" || txt.startsWith("QTY")) {
+      } else if (txt === "FROM") {
+        foundFrom = c;
+      } else if (txt === "TO") {
+        foundTo = c;
+      } else if (txt === "QTY" || txt.startsWith("QTY")) {
         foundQty = c;
       }
     }
 
-    if (foundAgent !== -1 && foundQty !== -1) {
+    if ((foundAgent !== -1 || foundName !== -1) && foundQty !== -1) {
       headerRowIdx = r;
-      agentColIdx = foundAgent;
+      agentColIdx = foundAgent !== -1 ? foundAgent : foundName;
+      if (foundFrom !== -1) fromColIdx = foundFrom;
+      if (foundTo !== -1) toColIdx = foundTo;
       qtyColIdx = foundQty;
-      if (foundName !== -1) nameColIdx = foundName;
+      if (foundName !== -1 && foundAgent !== -1) nameColIdx = foundName;
       break;
     }
   }
 
   // 3. Extract Rows
   const agentReturns: { agentCode: string; qty: number; agentName?: string }[] = [];
+  const unassignedReturns: { fromN: number; toN: number; qty: number }[] = [];
   let calculatedSum = 0;
   const startRow = headerRowIdx !== -1 ? headerRowIdx + 1 : 0;
 
@@ -483,7 +571,10 @@ export function parseReturnSheetDetailed(
     if (!row || row.length === 0) continue;
 
     // Detect Total Row
-    const isTotal = row.some((c) => String(c ?? "").trim().toUpperCase() === "TOTAL");
+    const isTotal = row.some((c) => {
+      const u = String(c ?? "").trim().toUpperCase();
+      return u === "TOTAL" || u === "GRAND TOTAL" || u.startsWith("TOTAL ");
+    });
     if (isTotal) {
       for (let c = row.length - 1; c >= 0; c--) {
         const n = toNumber(row[c]);
@@ -495,18 +586,37 @@ export function parseReturnSheetDetailed(
       continue;
     }
 
+    // Skip DRAW NO summary header rows
+    if (row.some((c) => String(c ?? "").toUpperCase().includes("DRAW NO"))) {
+      continue;
+    }
+
     const cAgent = row[agentColIdx];
     const cQty = row[qtyColIdx];
     const cName = nameColIdx !== -1 ? row[nameColIdx] : undefined;
 
     if (isLikelyHeaderCell(cAgent)) continue;
 
-    const agentCode = normalizeAgentCode(cAgent);
     const qty = toNumber(cQty);
+    if (!qty || qty <= 0) continue;
 
-    if (!agentCode || qty <= 0) continue;
+    const rawAgentStr = String(cAgent ?? "").trim();
+    const agentCode = rawAgentStr ? normalizeAgentCode(cAgent) : "";
     const upper = agentCode.toUpperCase();
+
     if (upper === "NAME" || upper === "TOTAL" || upper === "CODE") continue;
+
+    if (!agentCode) {
+      const fromDigits = String(row[fromColIdx] ?? "").replace(/\D/g, "");
+      const toDigits = String(row[toColIdx] ?? "").replace(/\D/g, "");
+      const fromN = fromDigits ? Number(fromDigits) : 0;
+      const toN = toDigits ? Number(toDigits) : 0;
+      if (headerRowIdx !== -1 || fromN > 0 || toN > 0) {
+        unassignedReturns.push({ fromN, toN, qty });
+        calculatedSum += qty;
+      }
+      continue;
+    }
 
     agentReturns.push({
       agentCode,
@@ -526,6 +636,7 @@ export function parseReturnSheetDetailed(
     reason,
     totalQty: finalTotal,
     agentReturns,
+    unassignedReturns,
   };
 }
 
@@ -690,6 +801,8 @@ export default function ReturnAnalysisPage() {
   });
   const [reportMode, setReportMode] = useState<"daily" | "weekly" | "monthly">("daily");
   const [returnThreshold, setReturnThreshold] = useState<number>(5);
+  const [thresholdConfig, setThresholdConfig] = useState<ReturnThresholdConfig | undefined>(undefined);
+  const [excludeWaivedLotteries, setExcludeWaivedLotteries] = useState<boolean>(true);
   const [isSavingThresholdCloud, setIsSavingThresholdCloud] = useState<boolean>(false);
   const [thresholdCloudSuccess, setThresholdCloudSuccess] = useState<boolean>(false);
 
@@ -714,7 +827,9 @@ export default function ReturnAnalysisPage() {
     let mounted = true;
     loadReturnThresholds()
       .then((cfg) => {
-        if (mounted && typeof cfg.defaultThreshold === "number" && cfg.defaultThreshold > 0) {
+        if (!mounted) return;
+        setThresholdConfig(cfg);
+        if (typeof cfg.defaultThreshold === "number" && cfg.defaultThreshold > 0) {
           setReturnThreshold(cfg.defaultThreshold);
         }
       })
@@ -722,8 +837,11 @@ export default function ReturnAnalysisPage() {
 
     const handleThresholdUpdate = (e: Event) => {
       const detail = (e as CustomEvent<ReturnThresholdConfig>).detail;
-      if (detail && mounted && typeof detail.defaultThreshold === "number") {
-        setReturnThreshold(detail.defaultThreshold);
+      if (detail && mounted) {
+        setThresholdConfig(detail);
+        if (typeof detail.defaultThreshold === "number") {
+          setReturnThreshold(detail.defaultThreshold);
+        }
       }
     };
     window.addEventListener("dlb-thresholds-updated", handleThresholdUpdate);
@@ -758,8 +876,11 @@ export default function ReturnAnalysisPage() {
   const [salesFiles, setSalesFiles] = useState<File[]>([]);
   const [returnFiles, setReturnFiles] = useState<File[]>([]);
 
+  // Parsed per-file datasets (used for waived-lottery filtering, highest-volume name resolution & agent aggregation)
+  const [parsedSalesDatasets, setParsedSalesDatasets] = useState<ParsedSalesFile[]>([]);
+  const [parsedReturnDatasets, setParsedReturnDatasets] = useState<ParsedReturnFile[]>([]);
+
   // Results & status
-  const [allAgentResults, setAllAgentResults] = useState<AgentResultRow[]>([]);
   const [excludedAgents, setExcludedAgents] = useState<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
   const [isBusy, setIsBusy] = useState<boolean>(false);
@@ -1070,30 +1191,154 @@ ${letterAgentCode}`;
 
   const sinhalaDate = useMemo(() => getSinhalaDateParts(selectedDate), [selectedDate]);
 
+  const waivedLotteriesList = useMemo(() => thresholdConfig?.waivedLotteries || [], [thresholdConfig]);
+
+  const allAgentResults = useMemo(() => {
+    if (parsedSalesDatasets.length === 0) return [];
+
+    const activeSales = parsedSalesDatasets.filter(
+      (f) => !(excludeWaivedLotteries && f.lottery && isLotteryWaived(f.lottery, thresholdConfig))
+    );
+    const activeReturns = parsedReturnDatasets.filter(
+      (f) => !(excludeWaivedLotteries && f.lottery && isLotteryWaived(f.lottery, thresholdConfig))
+    );
+
+    const salesSum = new Map<string, number>();
+    const nameVolMap = new Map<string, Map<string, number>>();
+    const fallbackNameMap = new Map<string, string>();
+    const rangesByLottery = new Map<string, { code: string; fromN: number; toN: number }[]>();
+
+    for (const sf of activeSales) {
+      for (const row of sf.rows) {
+        salesSum.set(row.agentCode, (salesSum.get(row.agentCode) ?? 0) + row.qty);
+        if (row.agentName) {
+          let volByName = nameVolMap.get(row.agentCode);
+          if (!volByName) {
+            volByName = new Map<string, number>();
+            nameVolMap.set(row.agentCode, volByName);
+          }
+          volByName.set(row.agentName, (volByName.get(row.agentName) ?? 0) + row.qty);
+        }
+        if (sf.lottery && typeof row.fromN === "number" && typeof row.toN === "number") {
+          const list = rangesByLottery.get(sf.lottery) || [];
+          list.push({ code: row.agentCode, fromN: row.fromN, toN: row.toN });
+          rangesByLottery.set(sf.lottery, list);
+        }
+      }
+    }
+
+    const nameMap = new Map<string, string>();
+    for (const [code, volByName] of nameVolMap.entries()) {
+      let bestName = "";
+      let bestVol = -1;
+      for (const [nm, vol] of volByName.entries()) {
+        if (vol > bestVol) {
+          bestVol = vol;
+          bestName = nm;
+        }
+      }
+      if (bestName) nameMap.set(code, bestName);
+    }
+
+    const returnSum = new Map<string, number>();
+    let unassignedTotalQty = 0;
+
+    for (const rf of activeReturns) {
+      for (const row of rf.agentReturns) {
+        returnSum.set(row.agentCode, (returnSum.get(row.agentCode) ?? 0) + row.qty);
+        if (row.agentName && !nameMap.has(row.agentCode) && !fallbackNameMap.has(row.agentCode)) {
+          fallbackNameMap.set(row.agentCode, row.agentName);
+        }
+      }
+      const lotRanges = rf.lottery ? rangesByLottery.get(rf.lottery) || [] : [];
+      for (const u of rf.unassignedReturns) {
+        let matchedAgent: string | null = null;
+        if (u.fromN > 0 && u.toN > 0 && lotRanges.length > 0) {
+          const hit = lotRanges.find((r) => u.fromN >= r.fromN && u.toN <= r.toN);
+          if (hit) matchedAgent = hit.code;
+        }
+        if (matchedAgent) {
+          returnSum.set(matchedAgent, (returnSum.get(matchedAgent) ?? 0) + u.qty);
+        } else {
+          unassignedTotalQty += u.qty;
+        }
+      }
+    }
+
+    const allCodes = new Set([...salesSum.keys(), ...returnSum.keys()]);
+    const merged: AgentResultRow[] = [];
+    for (const agentCode of allCodes) {
+      const salesQty = salesSum.get(agentCode) ?? 0;
+      const returnQty = returnSum.get(agentCode) ?? 0;
+      if (salesQty <= 0 && returnQty <= 0) continue;
+      const returnPct = salesQty > 0 ? (returnQty / salesQty) * 100 : 0;
+      merged.push({
+        rank: 0,
+        agentCode,
+        agentName: nameMap.get(agentCode) || fallbackNameMap.get(agentCode),
+        salesQty,
+        returnQty,
+        actualSales: salesQty - returnQty,
+        returnPct,
+      });
+    }
+
+    merged.sort((a, b) => b.returnPct - a.returnPct);
+
+    if (unassignedTotalQty > 0) {
+      merged.push({
+        rank: 0,
+        agentCode: "UNASSIGNED",
+        agentName: "Unassigned / Direct Distributor Stock",
+        salesQty: 0,
+        returnQty: unassignedTotalQty,
+        actualSales: -unassignedTotalQty,
+        returnPct: 0,
+        isUnassigned: true,
+      });
+    }
+
+    return merged;
+  }, [parsedSalesDatasets, parsedReturnDatasets, thresholdConfig, excludeWaivedLotteries]);
+
+  const clearParsedResults = () => {
+    setParsedSalesDatasets([]);
+    setParsedReturnDatasets([]);
+  };
+
   const filteredResults = useMemo(() => {
     let list = allAgentResults.filter((r) => !excludedAgents.has(r.agentCode));
     if (showOnlyExceeded) {
-      list = list.filter((r) => r.returnPct >= returnThreshold);
+      list = list.filter((r) => !r.isUnassigned && r.returnPct >= returnThreshold);
     }
-    list.sort((a, b) => b.returnPct - a.returnPct);
-    return list.map((r, idx) => ({
-      ...r,
-      rank: idx + 1,
-    }));
+    const regular = list.filter((r) => !r.isUnassigned).sort((a, b) => b.returnPct - a.returnPct);
+    const unassigned = list.filter((r) => r.isUnassigned);
+    return [
+      ...regular.map((r, idx) => ({ ...r, rank: idx + 1 })),
+      ...unassigned.map((r) => ({ ...r, rank: 0 })),
+    ];
   }, [allAgentResults, excludedAgents, showOnlyExceeded, returnThreshold]);
 
   const overallTotals = useMemo(() => {
     let totalSalesQty = 0;
     let totalReturnQty = 0;
+    let unassignedReturnQty = 0;
+    let uniqueAgents = 0;
     for (const r of filteredResults) {
+      if (r.isUnassigned) {
+        unassignedReturnQty += r.returnQty;
+      } else {
+        uniqueAgents += 1;
+      }
       totalSalesQty += r.salesQty;
       totalReturnQty += r.returnQty;
     }
     const overallReturnPct = totalSalesQty > 0 ? (totalReturnQty / totalSalesQty) * 100 : 0;
     return {
-      uniqueAgents: filteredResults.length,
+      uniqueAgents,
       totalSalesQty,
       totalReturnQty,
+      unassignedReturnQty,
       overallReturnPct,
     };
   }, [filteredResults]);
@@ -1125,15 +1370,19 @@ ${letterAgentCode}`;
     };
   }, [proofListRows]);
 
-  // Auto-initialize Proof selection with all agents exceeding return threshold (> 5%)
+  // Auto-initialize Proof selection with all sub-agents exceeding return threshold (> 5%)
   useEffect(() => {
     if (allAgentResults.length > 0) {
       const highReturns = new Set(
         allAgentResults
-          .filter((r) => r.returnPct >= returnThreshold)
+          .filter((r) => !r.isUnassigned && r.returnPct >= returnThreshold)
           .map((r) => r.agentCode)
       );
       setProofSelectedAgents(highReturns);
+      const firstRegular = allAgentResults.find((r) => !r.isUnassigned) || allAgentResults[0];
+      setSelectedAgent(firstRegular);
+    } else {
+      setProofSelectedAgents(new Set());
     }
   }, [allAgentResults, returnThreshold]);
 
@@ -1170,12 +1419,18 @@ ${letterAgentCode}`;
   }
 
   function handleSelectAllProofAgents() {
-    setProofSelectedAgents(new Set(filteredResults.map((r) => r.agentCode)));
+    setProofSelectedAgents(
+      new Set(filteredResults.filter((r) => !r.isUnassigned).map((r) => r.agentCode))
+    );
   }
 
   function handleSelectExceededProofAgents() {
     setProofSelectedAgents(
-      new Set(allAgentResults.filter((r) => r.returnPct >= returnThreshold).map((r) => r.agentCode))
+      new Set(
+        allAgentResults
+          .filter((r) => !r.isUnassigned && r.returnPct >= returnThreshold)
+          .map((r) => r.agentCode)
+      )
     );
   }
 
@@ -1213,9 +1468,14 @@ ${letterAgentCode}`;
   async function processReturnFilesDetailed(
     files: File[],
     records?: ReturnUploadedFileRecord[]
-  ) {
+  ): Promise<{
+    nextAgentMap: Record<string, Record<string, number>>;
+    nextTotals: Record<string, number>;
+    parsedFiles: ParsedReturnFile[];
+  }> {
     const nextAgentMap: Record<string, Record<string, number>> = {};
     const nextTotals: Record<string, number> = {};
+    const parsedFiles: ParsedReturnFile[] = [];
     let matchedDistributorCode: string | null = null;
     let matchedDistributorName: string | null = null;
     let matchedDistrict: string | null = null;
@@ -1231,9 +1491,11 @@ ${letterAgentCode}`;
         gameName: rec?.gameName || (f as any).gameName,
       });
 
-      const lot = toOfficialSinhalaLotteryName(
-        rec?.gameId || rec?.gameName || rec?.fileName || f.name || parsed.lottery || ""
-      );
+      const lot =
+        parsed.lottery ||
+        toOfficialSinhalaLotteryName(
+          rec?.gameId || rec?.gameName || rec?.fileName || f.name || ""
+        );
 
       const fileReturnQty =
         typeof rec?.returnQty === "number" && rec.returnQty > 0
@@ -1241,6 +1503,14 @@ ${letterAgentCode}`;
           : parsed.totalQty > 0
           ? parsed.totalQty
           : extractFileReturnQuantity(d);
+
+      parsedFiles.push({
+        lottery: lot,
+        fileName: f.name,
+        totalQty: fileReturnQty,
+        agentReturns: parsed.agentReturns,
+        unassignedReturns: parsed.unassignedReturns || [],
+      });
 
       if (lot && OFFICIAL_SINHALA_LOTTERIES.includes(lot)) {
         // Add to date totals
@@ -1289,7 +1559,7 @@ ${letterAgentCode}`;
 
     syncLetterQtys(nextTotals);
 
-    return { nextAgentMap, nextTotals };
+    return { nextAgentMap, nextTotals, parsedFiles };
   }
 
   async function fetchAndProcessReturnsForDate(
@@ -1377,7 +1647,7 @@ ${letterAgentCode}`;
 
         // If no files found for the selected date, clear previous calculations
         if (erpFiles.length === 0 && retFiles.length === 0) {
-          setAllAgentResults([]);
+          clearParsedResults();
           setExcludedAgents(new Set());
           setDateLotteryTotals({});
           setLotteryBookQtys({
@@ -1394,14 +1664,14 @@ ${letterAgentCode}`;
           return;
         }
 
-        // Automatically fetch and parse actual returns for the selected date to fill Notice letter blanks
-        if (retFiles && retFiles.length > 0) {
-          fetchAndProcessReturnsForDate(selectedDate, retFiles);
-        }
-
-        // Automatically execute full sales vs returns analysis when both are present
+        // Execute full sales vs returns analysis when both are present, or fetch return blanks alone
         if (erpFiles && erpFiles.length > 0 && retFiles && retFiles.length > 0) {
           handleLoadSavedAndRun(erpFiles, retFiles);
+        } else if (retFiles && retFiles.length > 0) {
+          clearParsedResults();
+          fetchAndProcessReturnsForDate(selectedDate, retFiles);
+        } else {
+          clearParsedResults();
         }
       })
       .catch((err) => {
@@ -1415,68 +1685,56 @@ ${letterAgentCode}`;
     };
   }, [selectedDate, reportMode, activeDateRange]);
 
-  async function runAnalysisForFiles(sFiles: File[], rFiles: File[]) {
+  async function runAnalysisForFiles(
+    sFiles: File[],
+    rFiles: File[],
+    sRecords?: UploadedFileRecord[],
+    rRecords?: ReturnUploadedFileRecord[],
+    preParsedReturns?: ParsedReturnFile[]
+  ) {
     setError(null);
-    setAllAgentResults([]);
+    clearParsedResults();
     if (!selectedDate) return setError("Please select a date first.");
     if (sFiles.length === 0) return setError("Please upload at least one Sales file.");
 
     setIsBusy(true);
     try {
-      const allSalesRows: SaleRow[] = [];
-      const allReturnRows: ReturnRow[] = [];
+      const nextSalesDatasets: ParsedSalesFile[] = [];
+      let totalSalesRowsCount = 0;
 
-      for (const f of sFiles) {
+      for (let i = 0; i < sFiles.length; i++) {
+        const f = sFiles[i];
+        const rec = sRecords?.[i];
         const d = await readSheet2D(f);
-        allSalesRows.push(...parseSales(d));
-      }
-      if (!allSalesRows.length) {
-        throw new Error("No valid sales records parsed from the files.");
-      }
-      for (const f of rFiles) {
-        const d = await readSheet2D(f);
-        allReturnRows.push(...parseReturns(d));
-      }
-
-      const salesSum = new Map<string, number>();
-      const nameMap = new Map<string, string>();
-      for (const row of allSalesRows) {
-        salesSum.set(row.agentCode, (salesSum.get(row.agentCode) ?? 0) + row.qty);
-        if (row.agentName) {
-          nameMap.set(row.agentCode, row.agentName);
-        }
-      }
-
-      const returnSum = new Map<string, number>();
-      for (const row of allReturnRows) {
-        returnSum.set(row.agentCode, (returnSum.get(row.agentCode) ?? 0) + row.qty);
-      }
-
-      const merged: AgentResultRow[] = [];
-      for (const [agentCode, salesQty] of salesSum.entries()) {
-        if (salesQty <= 0) continue;
-        const returnQty = returnSum.get(agentCode) ?? 0;
-        const returnPct = (returnQty / salesQty) * 100;
-        merged.push({
-          rank: 0,
-          agentCode,
-          agentName: nameMap.get(agentCode),
-          salesQty,
-          returnQty,
-          actualSales: salesQty - returnQty,
-          returnPct,
+        const rows = parseSales(d);
+        totalSalesRowsCount += rows.length;
+        const lot = detectLotteryFromMetadata({
+          fileName: f.name,
+          gameId: rec?.gameId || (f as any).gameId,
+          gameName: rec?.gameName || (f as any).gameName,
+          sheetData: d,
+        });
+        nextSalesDatasets.push({
+          lottery: lot,
+          fileName: f.name,
+          rows,
         });
       }
+      if (totalSalesRowsCount === 0) {
+        throw new Error("No valid sales records parsed from the files.");
+      }
 
-      merged.sort((a, b) => b.returnPct - a.returnPct);
-      setAllAgentResults(merged);
+      let nextReturnDatasets: ParsedReturnFile[] = [];
+      if (preParsedReturns && preParsedReturns.length > 0) {
+        nextReturnDatasets = preParsedReturns;
+      } else if (rFiles.length > 0) {
+        const detailedRes = await processReturnFilesDetailed(rFiles, rRecords);
+        nextReturnDatasets = detailedRes.parsedFiles;
+      }
+
+      setParsedSalesDatasets(nextSalesDatasets);
+      setParsedReturnDatasets(nextReturnDatasets);
       setExcludedAgents(new Set());
-      if (rFiles.length > 0) {
-        await processReturnFilesDetailed(rFiles);
-      }
-      if (merged.length > 0) {
-        setSelectedAgent(merged[0]);
-      }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Failed to parse files.");
     } finally {
@@ -1511,9 +1769,12 @@ ${letterAgentCode}`;
             const res = await fetch(proxyUrl);
             if (!res.ok) return null;
             const blob = await res.blob();
-            return new File([blob], u.fileName, {
+            const file = new File([blob], u.fileName, {
               type: blob.type || "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             });
+            (file as any).gameId = u.gameId;
+            (file as any).gameName = u.gameName;
+            return { file, rec: u };
           } catch (e) {
             console.warn(`Could not load ERP file ${u.fileName}:`, e);
             return null;
@@ -1534,7 +1795,7 @@ ${letterAgentCode}`;
             });
             (file as any).gameId = u.gameId;
             (file as any).gameName = u.gameName;
-            return file;
+            return { file, rec: u };
           } catch (e) {
             console.warn(`Could not load Return file ${u.fileName}:`, e);
             return null;
@@ -1546,8 +1807,12 @@ ${letterAgentCode}`;
         Promise.all(retPromises),
       ]);
 
-      const fetchedSales = fetchedErpResults.filter((f): f is File => f !== null);
-      const fetchedReturns = fetchedRetResults.filter((f): f is File => f !== null);
+      const validErp = fetchedErpResults.filter((x): x is { file: File; rec: UploadedFileRecord } => x !== null);
+      const validRet = fetchedRetResults.filter((x): x is { file: File; rec: ReturnUploadedFileRecord } => x !== null);
+      const fetchedSales = validErp.map((x) => x.file);
+      const fetchedReturns = validRet.map((x) => x.file);
+      const fetchedErpRecords = validErp.map((x) => x.rec);
+      const fetchedRetRecords = validRet.map((x) => x.rec);
 
       if (fetchedSales.length === 0) {
         throw new Error("Unable to download ERP sales files from storage.");
@@ -1556,10 +1821,19 @@ ${letterAgentCode}`;
       setSalesFiles(fetchedSales);
       setReturnFiles(fetchedReturns);
 
+      let preParsedReturns: ParsedReturnFile[] = [];
       if (fetchedReturns.length > 0) {
-        await processReturnFilesDetailed(fetchedReturns, retToUse);
+        const detailed = await processReturnFilesDetailed(fetchedReturns, fetchedRetRecords);
+        preParsedReturns = detailed.parsedFiles;
+        setReturnsLoadedDate(selectedDate);
       }
-      await runAnalysisForFiles(fetchedSales, fetchedReturns);
+      await runAnalysisForFiles(
+        fetchedSales,
+        fetchedReturns,
+        fetchedErpRecords,
+        fetchedRetRecords,
+        preParsedReturns
+      );
     } catch (err: any) {
       console.error("Auto analysis failed:", err);
       setError(err?.message || "Error running sales vs returns analysis.");
@@ -2009,7 +2283,7 @@ ${letterAgentCode}`;
                       const d = e.target.value;
                       if (d) {
                         setSelectedDate(d);
-                        setAllAgentResults([]);
+                        clearParsedResults();
                         setExcludedAgents(new Set());
                       }
                     }}
@@ -3255,7 +3529,7 @@ ${letterAgentCode}`;
                               type="button"
                               onClick={() => {
                                 setReportMode(mode);
-                                setAllAgentResults([]);
+                                clearParsedResults();
                                 setExcludedAgents(new Set());
                               }}
                               className={`px-3 py-1.5 text-xs font-bold rounded-xl transition ${
@@ -3282,7 +3556,7 @@ ${letterAgentCode}`;
                   value={selectedDate}
                   onChange={(e) => {
                     setSelectedDate(e.target.value);
-                    setAllAgentResults([]);
+                    clearParsedResults();
                     setExcludedAgents(new Set());
                   }}
                   className="w-full rounded-2xl border-2 border-slate-200 bg-white px-3.5 py-2 text-sm font-mono font-bold text-slate-900 focus:outline-none focus:border-purple-600 shadow-2xs"
@@ -3388,7 +3662,7 @@ ${letterAgentCode}`;
                         multiple
                         onChange={(e) => {
                           setSalesFiles(Array.from(e.target.files ?? []));
-                          setAllAgentResults([]);
+                          clearParsedResults();
                         }}
                         className="mt-1 block w-full text-xs"
                       />
@@ -3406,7 +3680,7 @@ ${letterAgentCode}`;
                         multiple
                         onChange={(e) => {
                           setReturnFiles(Array.from(e.target.files ?? []));
-                          setAllAgentResults([]);
+                          clearParsedResults();
                         }}
                         className="mt-1 block w-full text-xs"
                       />
@@ -3460,6 +3734,11 @@ ${letterAgentCode}`;
                 <div className="text-xl sm:text-2xl font-black font-mono text-rose-700 mt-1">
                   {overallTotals.totalReturnQty.toLocaleString()}
                 </div>
+                {overallTotals.unassignedReturnQty > 0 && (
+                  <div className="text-[10px] text-amber-700 font-semibold mt-0.5">
+                    Includes {overallTotals.unassignedReturnQty.toLocaleString()} direct/unassigned
+                  </div>
+                )}
               </div>
 
               <div
@@ -3536,7 +3815,7 @@ ${letterAgentCode}`;
                   >
                     <span>✓ Over {returnThreshold}%</span>
                     <span className="px-1.5 py-0.2 rounded-full bg-rose-200 text-rose-900 text-[10px] font-mono">
-                      {allAgentResults.filter((r) => r.returnPct >= returnThreshold).length}
+                      {allAgentResults.filter((r) => !r.isUnassigned && r.returnPct >= returnThreshold).length}
                     </span>
                   </button>
                   <button
@@ -3553,6 +3832,22 @@ ${letterAgentCode}`;
                   >
                     Clear
                   </button>
+                  {waivedLotteriesList.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setExcludeWaivedLotteries((prev) => !prev)}
+                      className={`px-2.5 py-1 rounded-lg font-bold border transition text-[11px] cursor-pointer ${
+                        excludeWaivedLotteries
+                          ? "bg-purple-100 text-purple-900 border-purple-300 shadow-2xs"
+                          : "bg-amber-50 text-amber-800 border-amber-300"
+                      }`}
+                      title="Toggle whether board-waived lotteries are excluded from agent sales & return totals"
+                    >
+                      {excludeWaivedLotteries
+                        ? `Waived Excluded (${waivedLotteriesList.map((id) => findLotteryInfo(id)?.name || id).join(", ")})`
+                        : `All Lotteries Included`}
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -3632,7 +3927,7 @@ ${letterAgentCode}`;
                     </thead>
                     <tbody className="divide-y divide-slate-100 font-mono">
                       {filteredResults.map((r) => {
-                        const isExceeded = r.returnPct >= returnThreshold;
+                        const isExceeded = !r.isUnassigned && r.returnPct >= returnThreshold;
                         const isTicked = proofSelectedAgents.has(r.agentCode);
 
                         return (
@@ -3640,7 +3935,9 @@ ${letterAgentCode}`;
                             key={r.agentCode}
                             onClick={() => handleToggleProofAgent(r.agentCode)}
                             className={`cursor-pointer transition-colors ${
-                              isTicked
+                              r.isUnassigned
+                                ? "bg-amber-50/70 hover:bg-amber-100/60"
+                                : isTicked
                                 ? "bg-purple-50/70 font-semibold"
                                 : isExceeded
                                 ? "bg-rose-50/30 hover:bg-rose-50/60"
@@ -3658,8 +3955,18 @@ ${letterAgentCode}`;
                                 className="rounded border-slate-300 text-purple-600 focus:ring-purple-500 cursor-pointer"
                               />
                             </td>
-                            <td className="px-3 py-2.5 font-sans text-slate-400">{r.rank}</td>
-                            <td className="px-3 py-2.5 font-bold text-slate-900">{r.agentCode}</td>
+                            <td className="px-3 py-2.5 font-sans text-slate-400">
+                              {r.isUnassigned ? "—" : r.rank}
+                            </td>
+                            <td className="px-3 py-2.5 font-bold text-slate-900">
+                              {r.isUnassigned ? (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold border border-amber-300">
+                                  DIRECT
+                                </span>
+                              ) : (
+                                r.agentCode
+                              )}
+                            </td>
                             <td
                               className="px-3 py-2.5 font-sans text-slate-800 font-semibold truncate max-w-[160px]"
                               title={r.agentName}
@@ -3667,17 +3974,21 @@ ${letterAgentCode}`;
                               {r.agentName || "—"}
                             </td>
                             <td className="px-3 py-2.5 text-right text-slate-700">
-                              {r.salesQty.toLocaleString()}
+                              {r.isUnassigned ? "—" : r.salesQty.toLocaleString()}
                             </td>
                             <td className="px-3 py-2.5 text-right font-bold text-rose-700">
                               {r.returnQty.toLocaleString()}
                             </td>
                             <td
                               className={`px-3 py-2.5 text-right font-black ${
-                                isExceeded ? "text-rose-600" : "text-slate-800"
+                                r.isUnassigned
+                                  ? "text-amber-700 font-sans text-[11px]"
+                                  : isExceeded
+                                  ? "text-rose-600"
+                                  : "text-slate-800"
                               }`}
                             >
-                              {r.returnPct.toFixed(2)}%
+                              {r.isUnassigned ? "No Agent" : `${r.returnPct.toFixed(2)}%`}
                             </td>
                             <td className="px-3 py-2.5 text-center font-sans">
                               <span

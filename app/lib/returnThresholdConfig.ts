@@ -167,19 +167,30 @@ export function findLotteryInfo(gameOrName: string): DlbLotteryInfo | undefined 
     }
   }
 
-  // 4. Substring alias match
+  // 4. Long phrase / name substring match (normalize separators like "_" and "-" to spaces)
+  const normBase = base.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
   for (const lot of DLB_LOTTERY_LIST) {
     for (const a of lot.aliases) {
-      if (
-        (a.length >= 2 && (s === a || base === a)) ||
-        (a.length >= 3 && (s.includes(a) || base.includes(a)))
-      ) {
+      if (a.length >= 5 && normBase.includes(a)) {
         return lot;
       }
     }
   }
 
-  // 5. Special Sinhala prefix
+  // 5. Short code token match (2-4 char codes only match at token boundaries, not inside words like SAMP-ATH-A)
+  for (const lot of DLB_LOTTERY_LIST) {
+    for (const a of lot.aliases) {
+      if (a.length >= 2 && a.length <= 4) {
+        if (s === a || base === a) return lot;
+        const escaped = a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`(?:^|[^A-Z])${escaped}(?:[^A-Z]|$)`).test(base)) {
+          return lot;
+        }
+      }
+    }
+  }
+
+  // 6. Special Sinhala prefix
   for (const lot of DLB_LOTTERY_LIST) {
     if (lot.sinhalaName && gameOrName.includes(lot.sinhalaName)) {
       return lot;
