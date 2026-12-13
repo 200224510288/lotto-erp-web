@@ -1843,32 +1843,125 @@ ${letterAgentCode}`;
     }
   }
 
-  function handlePrintActive() {
-    setPrintBundle(false);
+  function getPdfBaseName(kind: "notice" | "proof" | "bundle"): string {
+    const safeDate = selectedDate || todayKey();
+    const safeCode = (letterAgentCode || "030409").replace(/[^a-zA-Z0-9_-]/g, "");
+    if (kind === "notice") return `Notice_${safeDate}_${safeCode}`;
+    if (kind === "proof") return `Proof_${safeDate}_${safeCode}`;
+    return `Notice_Proof_${safeDate}_${safeCode}`;
+  }
+
+  function printWithTitle(title: string, cleanup?: () => void) {
+    const prevTitle = document.title;
+    document.title = title;
+    const restore = () => {
+      document.title = prevTitle;
+      window.removeEventListener("afterprint", restore);
+      cleanup?.();
+    };
+    window.addEventListener("afterprint", restore);
     setTimeout(() => {
       window.print();
-    }, 50);
+      setTimeout(restore, 1000);
+    }, 60);
+  }
+
+  function handlePrintActive() {
+    setPrintBundle(false);
+    printWithTitle(getPdfBaseName(activePreviewTab === "notice" ? "notice" : "proof"));
   }
 
   function handlePrintBoth() {
     setPrintBundle(true);
-    setTimeout(() => {
-      window.print();
-      setPrintBundle(false);
-    }, 100);
+    printWithTitle(getPdfBaseName("bundle"), () => setPrintBundle(false));
+  }
+
+  async function renderElementToCanvas(el: HTMLElement) {
+    const html2canvas = (await import("html2canvas")).default;
+    const probeCanvas = document.createElement("canvas");
+    const probeCtx = probeCanvas.getContext("2d");
+    const toRgb = (cssColor: string, fallback = "#0f172a"): string => {
+      if (!probeCtx || !cssColor) return fallback;
+      try {
+        probeCtx.fillStyle = fallback;
+        probeCtx.fillStyle = cssColor;
+        const out = probeCtx.fillStyle;
+        if (typeof out === "string" && (out.startsWith("#") || out.startsWith("rgb"))) {
+          return out;
+        }
+      } catch {}
+      return fallback;
+    };
+
+    const sanitizeUnsupportedCssColors = (rawCss: string): string =>
+      rawCss.replace(
+        /(?:oklch|oklab|lab|lch|color-mix)\((?:[^()]|\([^()]*\))*\)/gi,
+        (match) => toRgb(match, "#334155")
+      );
+
+    return html2canvas(el, {
+      scale: 2.5,
+      useCORS: true,
+      backgroundColor: "#ffffff",
+      onclone: (clonedDoc, clonedEl) => {
+        clonedEl.classList.remove("hidden");
+        clonedEl.style.display = "block";
+
+        // 1. Replace modern CSS color functions inside cloned <style> tags so html2canvas never throws on Tailwind v4 oklch/lab rules
+        clonedDoc.querySelectorAll("style").forEach((styleNode) => {
+          if (styleNode.textContent && /(oklch|oklab|lab|lch|color-mix)\(/i.test(styleNode.textContent)) {
+            styleNode.textContent = sanitizeUnsupportedCssColors(styleNode.textContent);
+          }
+        });
+
+        // 2. Replace editable <input> elements inside the cloned sheet with centered text spans for crisp PDF rendering
+        clonedEl.querySelectorAll("input").forEach((inp) => {
+          const span = clonedDoc.createElement("div");
+          span.textContent = inp.value || inp.placeholder || "";
+          span.className = inp.className;
+          span.style.textAlign = "center";
+          span.style.color = "#000000";
+          span.style.backgroundColor = "transparent";
+          inp.parentNode?.replaceChild(span, inp);
+        });
+
+        // 3. Inline safe RGB colors & strip heavy Tailwind v4 box-shadows on the cloned subtree
+        const win = clonedDoc.defaultView || window;
+        const allNodes = [clonedEl, ...Array.from(clonedEl.querySelectorAll<HTMLElement>("*"))];
+        const colorProps: Array<[keyof CSSStyleDeclaration, string]> = [
+          ["color", "#000000"],
+          ["backgroundColor", "transparent"],
+          ["borderTopColor", "#1e293b"],
+          ["borderRightColor", "#1e293b"],
+          ["borderBottomColor", "#1e293b"],
+          ["borderLeftColor", "#1e293b"],
+          ["outlineColor", "transparent"],
+        ];
+        for (const node of allNodes) {
+          const cs = win.getComputedStyle(node);
+          node.style.boxShadow = "none";
+          for (const [prop, fallback] of colorProps) {
+            const val = cs[prop];
+            if (typeof val === "string" && /(oklch|oklab|lab|lch|color-mix)/i.test(val)) {
+              (node.style as any)[prop] = toRgb(val, fallback);
+            }
+          }
+        }
+        clonedEl.style.backgroundColor = "#ffffff";
+        clonedEl.style.boxShadow = "none";
+        clonedEl.style.border = "none";
+        clonedEl.style.outline = "none";
+      },
+    });
   }
 
   async function handleDownloadActivePdf() {
     const el = activePreviewTab === "notice" ? previewSheetRef.current : proofSheetRef.current;
     if (!el) return;
+    const kind = activePreviewTab === "notice" ? "notice" : "proof";
     try {
       setIsDownloadingLetter(true);
-      const html2canvas = (await import("html2canvas")).default;
-      const canvas = await html2canvas(el, {
-        scale: 2.5,
-        useCORS: true,
-        backgroundColor: "#ffffff",
-      });
+      const canvas = await renderElementToCanvas(el);
       const imgData = canvas.toDataURL("image/png");
       const pdf = new jsPDF({
         orientation: "portrait",
@@ -1877,11 +1970,11 @@ ${letterAgentCode}`;
       });
       const pdfWidth = pdf.internal.pageSize.getWidth();
       const pdfPageHeight = pdf.internal.pageSize.getHeight();
-      let pdfHeight = (canvas.height * pdfWidth) / canvas.width;
+      const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
       let finalW = pdfWidth;
       let finalH = pdfHeight;
       let posX = 0;
-      let posY = 0;
+      const posY = 0;
       if (finalH > pdfPageHeight) {
         const ratio = pdfPageHeight / finalH;
         finalH = pdfPageHeight;
@@ -1889,14 +1982,10 @@ ${letterAgentCode}`;
         posX = (pdfWidth - finalW) / 2;
       }
       pdf.addImage(imgData, "PNG", posX, posY, finalW, finalH);
-      const filename =
-        activePreviewTab === "notice"
-          ? `DLB_Return_Notice_${letterAgentCode || "030409"}_${selectedDate}.pdf`
-          : `DLB_Agent_Proof_Annexure_${letterAgentCode || "030409"}_${selectedDate}.pdf`;
-      pdf.save(filename);
+      pdf.save(`${getPdfBaseName(kind)}.pdf`);
     } catch (err) {
       console.error("PDF generation failed, launching print fallback:", err);
-      window.print();
+      printWithTitle(getPdfBaseName(kind));
     } finally {
       setIsDownloadingLetter(false);
     }
@@ -1908,17 +1997,8 @@ ${letterAgentCode}`;
     if (!elNotice || !elProof) return handleDownloadActivePdf();
     try {
       setIsDownloadingLetter(true);
-      const html2canvas = (await import("html2canvas")).default;
-      const canvasNotice = await html2canvas(elNotice, {
-        scale: 2.5,
-        useCORS: true,
-        backgroundColor: "#ffffff",
-      });
-      const canvasProof = await html2canvas(elProof, {
-        scale: 2.5,
-        useCORS: true,
-        backgroundColor: "#ffffff",
-      });
+      const canvasNotice = await renderElementToCanvas(elNotice);
+      const canvasProof = await renderElementToCanvas(elProof);
 
       const pdf = new jsPDF({
         orientation: "portrait",
@@ -1930,38 +2010,36 @@ ${letterAgentCode}`;
       const pdfPageHeight = pdf.internal.pageSize.getHeight();
 
       // Page 1: Notice Letter
-      let noticeHeight = (canvasNotice.height * pdfWidth) / canvasNotice.width;
+      const noticeHeight = (canvasNotice.height * pdfWidth) / canvasNotice.width;
       let noticeW = pdfWidth;
       let noticeH = noticeHeight;
       let noticeX = 0;
-      let noticeY = 0;
       if (noticeH > pdfPageHeight) {
         const ratio = pdfPageHeight / noticeH;
         noticeH = pdfPageHeight;
         noticeW = pdfWidth * ratio;
         noticeX = (pdfWidth - noticeW) / 2;
       }
-      pdf.addImage(canvasNotice.toDataURL("image/png"), "PNG", noticeX, noticeY, noticeW, noticeH);
+      pdf.addImage(canvasNotice.toDataURL("image/png"), "PNG", noticeX, 0, noticeW, noticeH);
 
       // Page 2: Proof Annexure
       pdf.addPage();
-      let proofHeight = (canvasProof.height * pdfWidth) / canvasProof.width;
+      const proofHeight = (canvasProof.height * pdfWidth) / canvasProof.width;
       let proofW = pdfWidth;
       let proofH = proofHeight;
       let proofX = 0;
-      let proofY = 0;
       if (proofH > pdfPageHeight) {
         const ratio = pdfPageHeight / proofH;
         proofH = pdfPageHeight;
         proofW = pdfWidth * ratio;
         proofX = (pdfWidth - proofW) / 2;
       }
-      pdf.addImage(canvasProof.toDataURL("image/png"), "PNG", proofX, proofY, proofW, proofH);
+      pdf.addImage(canvasProof.toDataURL("image/png"), "PNG", proofX, 0, proofW, proofH);
 
-      pdf.save(`DLB_Notice_and_Proof_Bundle_${letterAgentCode || "030409"}_${selectedDate}.pdf`);
+      pdf.save(`${getPdfBaseName("bundle")}.pdf`);
     } catch (err) {
       console.error("Bundle PDF generation failed:", err);
-      window.print();
+      handlePrintBoth();
     } finally {
       setIsDownloadingLetter(false);
     }
@@ -2388,7 +2466,7 @@ ${letterAgentCode}`;
                   disabled={isDownloadingLetter}
                   onClick={handleDownloadActivePdf}
                   className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold transition shadow-xs flex items-center gap-1.5"
-                  title={`Download ${activePreviewTab === "notice" ? "Notice Letter" : "Proof Annexure"} as PDF`}
+                  title={`Download ${getPdfBaseName(activePreviewTab === "notice" ? "notice" : "proof")}.pdf`}
                 >
                   {isDownloadingLetter ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -2426,7 +2504,7 @@ ${letterAgentCode}`;
               <div
                 ref={previewSheetRef}
                 id="letter-preview-document"
-                className={`w-full max-w-[595px] bg-white rounded-sm shadow-2xl text-slate-900 border border-slate-200 dynamic-doc-spacing ${
+                className={`w-full max-w-[595px] bg-white rounded-sm shadow-2xl text-slate-900 dynamic-doc-spacing ${
                   activePreviewTab === "notice" || printBundle ? "block printable-preview-doc" : "hidden"
                 }`}
                 style={{
@@ -2651,7 +2729,7 @@ ${letterAgentCode}`;
               <div
                 ref={proofSheetRef}
                 id="proof-preview-document"
-                className={`w-full max-w-[595px] bg-white rounded-sm shadow-2xl text-black border border-black dynamic-doc-spacing ${
+                className={`w-full max-w-[595px] bg-white rounded-sm shadow-2xl text-black dynamic-doc-spacing ${
                   activePreviewTab === "proof" || printBundle ? "block printable-preview-doc" : "hidden"
                 }`}
                 style={{
