@@ -42,6 +42,14 @@ import {
 } from "./lib/gameAutoSelect";
 import DlbLotteryManagerModal from "./components/DlbLotteryManagerModal";
 import { loadDlbGames } from "./lib/dlbGameConfig";
+import {
+  DlbPortalDrawStock,
+  DlbPortalGameStock,
+  blocksMatchRanges,
+  findMatchingDlbDraw,
+  findMatchingDlbGameStock,
+  hasEmptyBlocks,
+} from "./lib/dlbRangeMatching";
 
 // Per-file available block for today’s stock
 type AvailabilityBlock = {
@@ -225,7 +233,13 @@ export default function HomePage() {
   const [isSavingAll, setIsSavingAll] = useState(false);
   const [isDownloadingAll, setIsDownloadingAll] = useState(false);
   const [isLoadingAllIntoProcessor, setIsLoadingAllIntoProcessor] = useState(false);
-  const [autoOpenWebsite, setAutoOpenWebsite] = useState(true);
+  const [autoFetchRanges, setAutoFetchRanges] = useState(true);
+  const [autoOpenWebsite, setAutoOpenWebsite] = useState(false);
+  const [dlbStocks, setDlbStocks] = useState<DlbPortalGameStock[]>([]);
+  const [dlbStocksFetchedAt, setDlbStocksFetchedAt] = useState<string | null>(null);
+  const [dlbStocksLocId, setDlbStocksLocId] = useState<string | null>(null);
+  const [dlbStocksLoading, setDlbStocksLoading] = useState(false);
+  const [dlbStocksError, setDlbStocksError] = useState<string | null>(null);
   const [showPostUploadActionModal, setShowPostUploadActionModal] = useState(false);
   const [showRobotInstructionsModal, setShowRobotInstructionsModal] = useState(false);
   const [showInitialWelcomeModal, setShowInitialWelcomeModal] = useState(true);
@@ -277,6 +291,87 @@ export default function HomePage() {
         return { ...updated, validationWarning: warning };
       })
     );
+  }
+
+  function applyStockRangesToConfig(
+    cfg: FileConfig,
+    stock: DlbPortalDrawStock,
+    overrideDrawDate: boolean = false
+  ): FileConfig {
+    if (!stock.availableRanges || stock.availableRanges.length === 0) return cfg;
+    const now = Date.now();
+    const newBlocks: AvailabilityBlock[] = stock.availableRanges.map((r, idx) => ({
+      id: `dlb-${cfg.id}-${idx}-${now}`,
+      from: r.startNo,
+      to: r.endNo,
+    }));
+    const newTrim = stock.recommendedTrim;
+    const nextDrawDate =
+      overrideDrawDate && stock.drawDateIso ? stock.drawDateIso : cfg.drawDate;
+    const warning = recalcValidationBlocks(newBlocks, newTrim);
+    return {
+      ...cfg,
+      drawDate: nextDrawDate,
+      trimDigits: newTrim,
+      blocks: newBlocks,
+      blockDraftFrom: "",
+      blockDraftTo: "",
+      validationWarning: warning,
+    };
+  }
+
+  function autoFillConfigsWithStocks(
+    configs: FileConfig[],
+    games: DlbPortalGameStock[],
+    onlyIfEmpty: boolean,
+    targetCfgId?: string
+  ): FileConfig[] {
+    if (!games || games.length === 0) return configs;
+    return configs.map((cfg) => {
+      if (targetCfgId && cfg.id !== targetCfgId) return cfg;
+      if (onlyIfEmpty && !hasEmptyBlocks(cfg.blocks)) return cfg;
+
+      const gameStock = findMatchingDlbGameStock(games, cfg.gameId);
+      const { exactMatch } = findMatchingDlbDraw(gameStock, cfg.drawDate);
+      if (!exactMatch || exactMatch.availableRanges.length === 0) return cfg;
+
+      return applyStockRangesToConfig(cfg, exactMatch, false);
+    });
+  }
+
+  async function fetchAndApplyLiveRanges(options?: {
+    forceRefresh?: boolean;
+    onlyIfEmpty?: boolean;
+    targetCfgId?: string;
+  }) {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    const onlyIfEmpty = options?.onlyIfEmpty ?? true;
+    const targetCfgId = options?.targetCfgId;
+
+    setDlbStocksLoading(true);
+    setDlbStocksError(null);
+    try {
+      const res = await fetch(`/api/dlb-ranges${forceRefresh ? "?refresh=1" : ""}`, {
+        cache: "no-store",
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      const games: DlbPortalGameStock[] = Array.isArray(data.games) ? data.games : [];
+      setDlbStocks(games);
+      setDlbStocksLocId(data.locId || null);
+      setDlbStocksFetchedAt(data.fetchedAt || new Date().toISOString());
+      setFileConfigs((prev) =>
+        autoFillConfigsWithStocks(prev, games, onlyIfEmpty, targetCfgId)
+      );
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to fetch live ranges from online.dlb.lk.";
+      setDlbStocksError(msg);
+    } finally {
+      setDlbStocksLoading(false);
+    }
   }
 
   // ------------- Load uploads for selected date -------------
@@ -357,7 +452,8 @@ export default function HomePage() {
   useEffect(() => {
     setFileConfigs((prev) => {
       if (prev.length === 0) return prev;
-      return applyAutoDetection(selectedDate, prev);
+      const updated = applyAutoDetection(selectedDate, prev);
+      return autoFillConfigsWithStocks(updated, dlbStocks, true);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedDate]);
@@ -426,9 +522,13 @@ export default function HomePage() {
       });
     }
 
-    setFileConfigs(applyAutoDetection(selectedDate, list));
+    const detectedList = applyAutoDetection(selectedDate, list);
+    setFileConfigs(autoFillConfigsWithStocks(detectedList, dlbStocks, true));
     if (list.length > 0) {
       setShowPostUploadActionModal(true);
+      if (autoFetchRanges) {
+        void fetchAndApplyLiveRanges({ onlyIfEmpty: true });
+      }
     }
     setPreviewTable([]);
     setPreviewLabel("");
@@ -659,10 +759,13 @@ export default function HomePage() {
       }
 
       const finalList = applyAutoDetection(selectedDate, list);
-      setFileConfigs(finalList);
+      setFileConfigs(autoFillConfigsWithStocks(finalList, dlbStocks, true));
       if (finalList.length > 0) {
         setCurrentConfigIndex(0);
         openDLBWebsite();
+        if (autoFetchRanges) {
+          void fetchAndApplyLiveRanges({ onlyIfEmpty: true });
+        }
       }
       setPreviewTable([]);
       setPreviewLabel("");
@@ -708,7 +811,10 @@ export default function HomePage() {
 
       const newList = [...fileConfigs, newConfig];
       const updatedList = applyAutoDetection(selectedDate, newList);
-      setFileConfigs(updatedList);
+      setFileConfigs(autoFillConfigsWithStocks(updatedList, dlbStocks, true));
+      if (autoFetchRanges) {
+        void fetchAndApplyLiveRanges({ onlyIfEmpty: true, targetCfgId: newConfig.id });
+      }
       
       // If this is the first config added, open the modal
       if (fileConfigs.length === 0) {
@@ -1184,16 +1290,26 @@ export default function HomePage() {
                 onChange={handleFileChange}
                 className="hidden"
               />
-              <div className="flex items-center justify-center gap-2">
-                <input
-                  id="auto-dlb"
-                  type="checkbox"
-                  checked={autoOpenWebsite}
-                  onChange={(e) => setAutoOpenWebsite(e.target.checked)}
-                  className="h-4 w-4"
-                />
-                <label htmlFor="auto-dlb" className="text-sm text-gray-700">
-                  Auto-open DLB Website alongside config modal
+              <div className="flex flex-wrap items-center justify-center gap-5">
+                <label htmlFor="auto-fetch-ranges" className="flex items-center gap-2 text-sm text-gray-800 cursor-pointer font-medium">
+                  <input
+                    id="auto-fetch-ranges"
+                    type="checkbox"
+                    checked={autoFetchRanges}
+                    onChange={(e) => setAutoFetchRanges(e.target.checked)}
+                    className="h-4 w-4"
+                  />
+                  Auto-fetch live ranges from online.dlb.lk
+                </label>
+                <label htmlFor="auto-dlb" className="flex items-center gap-2 text-sm text-gray-600 cursor-pointer">
+                  <input
+                    id="auto-dlb"
+                    type="checkbox"
+                    checked={autoOpenWebsite}
+                    onChange={(e) => setAutoOpenWebsite(e.target.checked)}
+                    className="h-4 w-4"
+                  />
+                  Also open online.dlb.lk website window
                 </label>
               </div>
             </div>
@@ -1202,12 +1318,39 @@ export default function HomePage() {
 
             {fileConfigs.length > 0 && (
               <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 text-blue-900">
+                    <span className="font-semibold">DLB Portal Live Ranges:</span>
+                    {dlbStocksLoading ? (
+                      <span className="text-blue-700">Fetching ranges from online.dlb.lk…</span>
+                    ) : dlbStocksError ? (
+                      <span className="text-red-700 font-medium">{dlbStocksError}</span>
+                    ) : dlbStocks.length > 0 ? (
+                      <span className="text-green-800">
+                        Loaded {dlbStocks.length} games{dlbStocksLocId ? ` (${dlbStocksLocId})` : ""}
+                        {dlbStocksFetchedAt
+                          ? ` • ${new Date(dlbStocksFetchedAt).toLocaleTimeString()}`
+                          : ""}
+                      </span>
+                    ) : (
+                      <span className="text-gray-600">Not fetched yet</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void fetchAndApplyLiveRanges({ forceRefresh: true, onlyIfEmpty: false })}
+                    disabled={dlbStocksLoading}
+                    className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-medium disabled:opacity-60 cursor-pointer"
+                  >
+                    {dlbStocksLoading ? "Fetching..." : "↻ Refresh & Auto-Fill Ranges"}
+                  </button>
+                </div>
+
                 {fileConfigs.map((cfg, index) => {
-                  const canSave =
-                    !!selectedDate &&
-                    cfg.autoDetectStatus === "ok" &&
-                    !!cfg.gameId &&
-                    savingFileId !== cfg.id;
+                  const matchedGame = findMatchingDlbGameStock(dlbStocks, cfg.gameId);
+                  const { exactMatch } = findMatchingDlbDraw(matchedGame, cfg.drawDate);
+                  const isAutoMatched =
+                    exactMatch && blocksMatchRanges(cfg.blocks, exactMatch.availableRanges);
 
                   return (
                     <div
@@ -1215,12 +1358,25 @@ export default function HomePage() {
                       className="border border-gray-300 rounded-lg p-3 bg-white flex items-center justify-between"
                     >
                       <div>
-                        <div className="text-xs font-medium text-gray-800 flex items-center gap-2">
+                        <div className="text-xs font-medium text-gray-800 flex flex-wrap items-center gap-2">
                           File {index + 1}: {cfg.file.name}
                           {cfg.isConfirmed ? (
                             <span className="px-1.5 py-0.5 bg-green-100 text-green-800 rounded text-[10px]">Confirmed</span>
                           ) : (
                             <span className="px-1.5 py-0.5 bg-yellow-100 text-yellow-800 rounded text-[10px]">Pending</span>
+                          )}
+                          {isAutoMatched ? (
+                            <span className="px-1.5 py-0.5 bg-blue-100 text-blue-800 rounded text-[10px]">
+                              ✓ Live Range Auto-filled ({exactMatch.availableQty} tkt)
+                            </span>
+                          ) : !hasEmptyBlocks(cfg.blocks) ? (
+                            <span className="px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded text-[10px]">
+                              {cfg.blocks.length} range(s) set
+                            </span>
+                          ) : (
+                            <span className="px-1.5 py-0.5 bg-gray-100 text-gray-600 rounded text-[10px]">
+                              Ranges empty
+                            </span>
                           )}
                         </div>
                         <div className="text-[11px] text-gray-500 mt-1">
@@ -1477,6 +1633,159 @@ export default function HomePage() {
                         <label htmlFor={`gap-modal-${cfg.id}`} className="text-[11px] text-gray-800">
                           Enable master gap filling
                         </label>
+                      </div>
+
+                      {/* Live DLB Portal Ranges */}
+                      <div className="mt-3 rounded border border-blue-200 bg-blue-50/70 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-semibold text-blue-950">
+                              Live DLB Portal Ranges ({cfg.gameId || "No game"})
+                            </span>
+                            {dlbStocksFetchedAt && (
+                              <span className="ml-2 text-[10px] text-blue-700">
+                                {new Date(dlbStocksFetchedAt).toLocaleTimeString()}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void fetchAndApplyLiveRanges({
+                                forceRefresh: true,
+                                onlyIfEmpty: false,
+                                targetCfgId: cfg.id,
+                              })
+                            }
+                            disabled={dlbStocksLoading}
+                            className="px-2 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-medium disabled:opacity-60 cursor-pointer"
+                          >
+                            {dlbStocksLoading ? "Fetching..." : "↻ Fetch Live"}
+                          </button>
+                        </div>
+
+                        {dlbStocksLoading && dlbStocks.length === 0 && (
+                          <p className="text-[11px] text-blue-700">
+                            Connecting to online.dlb.lk and loading available ranges…
+                          </p>
+                        )}
+
+                        {dlbStocksError && (
+                          <p className="text-[11px] text-red-700">{dlbStocksError}</p>
+                        )}
+
+                        {!dlbStocksLoading && !dlbStocksError && dlbStocks.length === 0 && (
+                          <p className="text-[11px] text-gray-600">
+                            Click &ldquo;Fetch Live&rdquo; to load available ticket ranges directly from online.dlb.lk.
+                          </p>
+                        )}
+
+                        {(() => {
+                          const gameStock = findMatchingDlbGameStock(dlbStocks, cfg.gameId);
+                          if (dlbStocks.length > 0 && !gameStock) {
+                            return (
+                              <p className="text-[11px] text-amber-800">
+                                No live issuable stock found on online.dlb.lk for game code{" "}
+                                <span className="font-semibold">{cfg.gameId || "—"}</span>.
+                              </p>
+                            );
+                          }
+                          if (!gameStock || gameStock.stocks.length === 0) return null;
+
+                          return (
+                            <div className="space-y-1.5">
+                              {gameStock.stocks.map((st, sIdx) => {
+                                const isDateMatch = st.drawDateIso === cfg.drawDate;
+                                const isApplied = blocksMatchRanges(cfg.blocks, st.availableRanges);
+
+                                return (
+                                  <div
+                                    key={`${st.drawDate}-${sIdx}`}
+                                    className={`rounded border p-2 bg-white text-[11px] ${
+                                      isDateMatch ? "border-blue-300" : "border-gray-200"
+                                    }`}
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-semibold text-gray-900">
+                                          Draw {st.drawDate}
+                                        </span>
+                                        {isDateMatch ? (
+                                          <span className="px-1.5 py-0.5 rounded bg-green-100 text-green-800 text-[10px] font-medium">
+                                            Matches file date
+                                          </span>
+                                        ) : (
+                                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">
+                                            File date: {cfg.drawDate}
+                                          </span>
+                                        )}
+                                        <span className="text-gray-600">
+                                          Series: <strong>{st.series || "-"}</strong> • Trim:{" "}
+                                          <strong>{st.recommendedTrim}</strong> • Avail Qty:{" "}
+                                          <strong>{st.availableQty.toLocaleString()}</strong>
+                                        </span>
+                                      </div>
+
+                                      <div className="flex items-center gap-1.5">
+                                        {isApplied ? (
+                                          <span className="px-2 py-0.5 rounded bg-green-100 text-green-800 font-semibold text-[10px]">
+                                            ✓ Applied
+                                          </span>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              updateFileConfig(cfg.id, (old) =>
+                                                applyStockRangesToConfig(old, st, false)
+                                              )
+                                            }
+                                            disabled={st.availableRanges.length === 0}
+                                            className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-medium disabled:opacity-50 cursor-pointer"
+                                          >
+                                            Apply Range{st.availableRanges.length > 1 ? "s" : ""}
+                                          </button>
+                                        )}
+                                        {!isDateMatch && st.drawDateIso && st.availableRanges.length > 0 && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              updateFileConfig(cfg.id, (old) =>
+                                                applyStockRangesToConfig(old, st, true)
+                                              )
+                                            }
+                                            className="px-2 py-0.5 rounded border border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-800 text-[10px] font-medium cursor-pointer"
+                                          >
+                                            Apply + Use {st.drawDate}
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    {st.availableRanges.length > 0 ? (
+                                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                        {st.availableRanges.map((rng, rIdx) => (
+                                          <span
+                                            key={`${rng.startNo}-${rng.endNo}-${rIdx}`}
+                                            className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-800"
+                                          >
+                                            {rng.startNo} → {rng.endNo}
+                                            <span className="text-slate-500 font-sans">
+                                              (Qty {rng.qty})
+                                            </span>
+                                          </span>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <p className="mt-1 text-[10px] text-gray-500">
+                                        No available ranges listed for this draw.
+                                      </p>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       {/* Availability blocks */}
