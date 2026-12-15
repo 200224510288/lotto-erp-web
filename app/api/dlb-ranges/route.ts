@@ -3,6 +3,8 @@ import { NextResponse } from "next/server";
 import { fetchDlbPortalStocks } from "../../lib/dlbPortalRanges";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["bom1", "sin1"];
+export const maxDuration = 30;
 
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);

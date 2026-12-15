@@ -2,6 +2,8 @@
 // Server-side helper to authenticate with https://online.dlb.lk and fetch
 // live issuable stock ranges from /api/DealerIssuableStocks/{Loc}.
 
+import dns from "node:dns/promises";
+import https from "node:https";
 import type {
   DlbPortalDrawStock,
   DlbPortalGameStock,
@@ -16,9 +18,12 @@ export type {
   DlbPortalStocksResponse,
 };
 
-const DLB_BASE_URL = "https://online.dlb.lk";
+const DLB_HOST = "online.dlb.lk";
+const DLB_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
-const STOCKS_CACHE_TTL_MS = 20 * 1000; // 20 seconds
+const STOCKS_CACHE_TTL_MS = 90 * 1000; // 90 seconds
+const REQUEST_TIMEOUT_MS = 6500; // 6.5 seconds per IP attempt
 
 type RawAvailableRange = {
   StartNo?: string;
@@ -49,6 +54,7 @@ type RawDealerIssuableStocksPayload = {
 type CachedSession = {
   cookieHeader: string;
   locId: string;
+  preferredIp?: string;
   expiresAt: number;
 };
 
@@ -66,15 +72,14 @@ const globalCache = globalThis as typeof globalThis & {
 class CookieJar {
   private cookies = new Map<string, string>();
 
-  updateFromResponse(res: Response) {
-    const rawList: string[] =
-      typeof res.headers.getSetCookie === "function"
-        ? res.headers.getSetCookie()
-        : res.headers.get("set-cookie")
-          ? [res.headers.get("set-cookie") as string]
-          : [];
+  updateFromSetCookie(rawList: string[] | string | undefined) {
+    const entries = Array.isArray(rawList)
+      ? rawList
+      : rawList
+        ? [rawList]
+        : [];
 
-    for (const entry of rawList) {
+    for (const entry of entries) {
       const firstPart = entry.split(";")[0];
       const eq = firstPart.indexOf("=");
       if (eq <= 0) continue;
@@ -95,6 +100,120 @@ class CookieJar {
   toHeader(): string {
     return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
   }
+}
+
+type HttpsResult = {
+  statusCode: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+  usedIp: string;
+};
+
+function requestSingleIp(
+  ip: string,
+  path: string,
+  options: {
+    method?: "GET" | "POST";
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+  }
+): Promise<HttpsResult> {
+  return new Promise((resolve, reject) => {
+    const method = options.method || "GET";
+    const headers: Record<string, string> = {
+      Host: DLB_HOST,
+      "User-Agent": DLB_USER_AGENT,
+      Connection: "close",
+      ...(options.headers || {}),
+    };
+    if (options.body !== undefined) {
+      headers["Content-Length"] = String(Buffer.byteLength(options.body));
+    }
+
+    const req = https.request(
+      {
+        host: ip,
+        port: 443,
+        path,
+        method,
+        servername: DLB_HOST,
+        headers,
+        agent: false,
+        timeout: options.timeoutMs ?? REQUEST_TIMEOUT_MS,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+            usedIp: ip,
+          });
+        });
+      }
+    );
+
+    req.on("timeout", () => {
+      const err = new Error(`Timed out after ${options.timeoutMs ?? REQUEST_TIMEOUT_MS}ms`) as Error & {
+        code?: string;
+      };
+      err.code = "ETIMEDOUT";
+      req.destroy(err);
+    });
+
+    req.on("error", (err) => {
+      reject(err);
+    });
+
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+async function resolveDlbIps(preferredIp?: string): Promise<string[]> {
+  try {
+    const records = await dns.lookup(DLB_HOST, { all: true, family: 4 });
+    const unique = [...new Set(records.map((r) => r.address))];
+    if (preferredIp && unique.includes(preferredIp)) {
+      return [preferredIp, ...unique.filter((ip) => ip !== preferredIp)];
+    }
+    return unique;
+  } catch {
+    return preferredIp ? [preferredIp] : [];
+  }
+}
+
+async function dlbHttpsRequest(
+  step: string,
+  path: string,
+  options: {
+    method?: "GET" | "POST";
+    headers?: Record<string, string>;
+    body?: string;
+    preferredIp?: string;
+  } = {}
+): Promise<HttpsResult> {
+  const ips = await resolveDlbIps(options.preferredIp);
+  if (ips.length === 0) {
+    throw new Error(`[${step}] DNS lookup returned no IPv4 addresses for ${DLB_HOST}.`);
+  }
+
+  const errors: string[] = [];
+  for (const ip of ips) {
+    try {
+      return await requestSingleIp(ip, path, options);
+    } catch (err: unknown) {
+      const e = err as Error & { code?: string };
+      errors.push(`${ip}: ${e.code || "ERR"} (${e.message})`);
+    }
+  }
+
+  throw new Error(`[${step}] Unable to reach ${DLB_HOST} (${errors.join("; ")})`);
 }
 
 export function normalizeDlbDateToIso(ddmmyyyy: string | null | undefined): string {
@@ -185,60 +304,61 @@ async function createAuthenticatedSession(
 ): Promise<CachedSession> {
   const jar = new CookieJar();
 
-  const loginGet = await fetch(`${DLB_BASE_URL}/Account/Login?ReturnUrl=%2FDealerOrder%2FCreate`, {
-    redirect: "manual",
-    cache: "no-store",
-  });
-  jar.updateFromResponse(loginGet);
+  const loginGet = await dlbHttpsRequest(
+    "loginGet",
+    "/Account/Login?ReturnUrl=%2FDealerOrder%2FCreate"
+  );
+  jar.updateFromSetCookie(loginGet.headers["set-cookie"]);
 
-  if (!loginGet.ok) {
-    throw new Error(`Failed to open DLB login page (HTTP ${loginGet.status}).`);
+  if (loginGet.statusCode < 200 || loginGet.statusCode >= 300) {
+    throw new Error(`Failed to open DLB login page (HTTP ${loginGet.statusCode}).`);
   }
 
-  const loginHtml = await loginGet.text();
-  const token = extractAntiForgeryToken(loginHtml);
+  const token = extractAntiForgeryToken(loginGet.body);
   if (!token) {
     throw new Error("Could not extract DLB login verification token.");
   }
 
-  const loginPost = await fetch(`${DLB_BASE_URL}/Account/Login?ReturnUrl=%2FDealerOrder%2FCreate`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      Cookie: jar.toHeader(),
-    },
-    body: new URLSearchParams({
-      __RequestVerificationToken: token,
-      UserId: userId,
-      Password: password,
-      RememberMe: "false",
-    }).toString(),
-    redirect: "manual",
-    cache: "no-store",
-  });
-  jar.updateFromResponse(loginPost);
+  const preferredIp = loginGet.usedIp;
+  const loginPost = await dlbHttpsRequest(
+    "loginPost",
+    "/Account/Login?ReturnUrl=%2FDealerOrder%2FCreate",
+    {
+      method: "POST",
+      preferredIp,
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Cookie: jar.toHeader(),
+      },
+      body: new URLSearchParams({
+        __RequestVerificationToken: token,
+        UserId: userId,
+        Password: password,
+        RememberMe: "false",
+      }).toString(),
+    }
+  );
+  jar.updateFromSetCookie(loginPost.headers["set-cookie"]);
 
-  if (loginPost.status !== 302 || !jar.has(".AspNet.ApplicationCookie")) {
+  if (loginPost.statusCode !== 302 || !jar.has(".AspNet.ApplicationCookie")) {
     throw new Error(
-      "DLB portal login failed. Please verify DLB_PORTAL_USER and DLB_PORTAL_PASSWORD."
+      `DLB portal login failed (HTTP ${loginPost.statusCode}). Please verify DLB_PORTAL_USER and DLB_PORTAL_PASSWORD.`
     );
   }
 
   let locId = (overrideLocId || "").trim();
   if (!locId) {
-    const createRes = await fetch(`${DLB_BASE_URL}/DealerOrder/Create`, {
+    const createRes = await dlbHttpsRequest("dealerOrderCreate", "/DealerOrder/Create", {
+      preferredIp,
       headers: { Cookie: jar.toHeader() },
-      redirect: "manual",
-      cache: "no-store",
     });
-    jar.updateFromResponse(createRes);
+    jar.updateFromSetCookie(createRes.headers["set-cookie"]);
 
-    if (!createRes.ok) {
-      throw new Error(`Failed to open DLB DealerOrder/Create (HTTP ${createRes.status}).`);
+    if (createRes.statusCode < 200 || createRes.statusCode >= 300) {
+      throw new Error(`Failed to open DLB DealerOrder/Create (HTTP ${createRes.statusCode}).`);
     }
 
-    const createHtml = await createRes.text();
-    const discovered = extractLocId(createHtml);
+    const discovered = extractLocId(createRes.body);
     if (!discovered) {
       throw new Error("Could not discover Distribution Center ID on DLB portal.");
     }
@@ -248,6 +368,7 @@ async function createAuthenticatedSession(
   return {
     cookieHeader: jar.toHeader(),
     locId,
+    preferredIp,
     expiresAt: Date.now() + SESSION_TTL_MS,
   };
 }
@@ -255,30 +376,32 @@ async function createAuthenticatedSession(
 async function fetchRawStocksWithSession(
   session: CachedSession
 ): Promise<{ needsReauth: true } | { needsReauth: false; payload: RawDealerIssuableStocksPayload }> {
-  const apiUrl = `${DLB_BASE_URL}/api/DealerIssuableStocks/${encodeURIComponent(session.locId)}`;
-  const res = await fetch(apiUrl, {
+  const apiPath = `/api/DealerIssuableStocks/${encodeURIComponent(session.locId)}`;
+  const res = await dlbHttpsRequest("fetchStocks", apiPath, {
+    preferredIp: session.preferredIp,
     headers: {
       Accept: "application/json",
       Cookie: session.cookieHeader,
     },
-    redirect: "manual",
-    cache: "no-store",
   });
 
-  if (res.status === 302 || res.status === 401 || res.status === 403) {
+  if (res.statusCode === 302 || res.statusCode === 401 || res.statusCode === 403) {
     return { needsReauth: true };
   }
 
-  if (!res.ok) {
-    throw new Error(`DLB stocks endpoint returned HTTP ${res.status}.`);
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`DLB stocks endpoint returned HTTP ${res.statusCode}.`);
   }
 
-  const contentType = res.headers.get("content-type") || "";
+  const rawContentType = res.headers["content-type"];
+  const contentType = Array.isArray(rawContentType)
+    ? rawContentType.join(";")
+    : rawContentType || "";
   if (!contentType.toLowerCase().includes("application/json")) {
     return { needsReauth: true };
   }
 
-  const payload = (await res.json()) as RawDealerIssuableStocksPayload;
+  const payload = JSON.parse(res.body) as RawDealerIssuableStocksPayload;
   return { needsReauth: false, payload };
 }
 
