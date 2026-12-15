@@ -230,15 +230,19 @@ export function computeRecommendedTrim(
   series: string | null | undefined,
   startNo: string | null | undefined
 ): 1 | 2 {
+  const cleanSeries = (series || "").trim();
+  if (cleanSeries.length > 0) {
+    if (cleanSeries.startsWith("0") || cleanSeries.length === 1) {
+      return 1;
+    }
+    return 2;
+  }
   const cleanDigits = String(startNo || "").replace(/[^\d]/g, "");
   if (cleanDigits.length >= 8) {
+    if (cleanDigits.startsWith("0")) return 1;
     const numericLen = String(Number(cleanDigits)).length;
     if (numericLen <= 8) return 1;
     return 2;
-  }
-  const cleanSeries = (series || "").trim();
-  if (cleanSeries.length === 2 && cleanSeries.startsWith("0")) {
-    return 1;
   }
   return 2;
 }

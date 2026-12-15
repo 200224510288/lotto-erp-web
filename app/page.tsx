@@ -46,6 +46,8 @@ import {
   DlbPortalDrawStock,
   DlbPortalGameStock,
   blocksMatchRanges,
+  detectTrimFromBarcode,
+  detectTrimFromErpRows,
   findMatchingDlbDraw,
   findMatchingDlbGameStock,
   hasEmptyBlocks,
@@ -71,6 +73,8 @@ type FileConfig = {
 
   // Trim first N digits from barcodes (ERP + blocks)
   trimDigits: number;
+  trimNote?: string | null;
+  trimManuallyEdited?: boolean;
 
   // Auto-detect safety
   autoDetectedGameId: string | null;
@@ -293,6 +297,30 @@ export default function HomePage() {
     );
   }
 
+  async function detectTrimConfigFromFile(
+    file: File
+  ): Promise<{ trimDigits: 1 | 2; trimNote: string | null }> {
+    try {
+      const ab = await file.arrayBuffer();
+      const wb = XLSX.read(ab, { type: "array" });
+      const sheet = wb.Sheets[wb.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json(sheet, {
+        header: 1,
+        raw: false,
+      }) as unknown[][];
+      const detected = detectTrimFromErpRows(rows);
+      if (detected) {
+        return {
+          trimDigits: detected.trim,
+          trimNote: `${detected.note} (from file)`,
+        };
+      }
+    } catch {
+      // Fallback to default 2 if file cannot be pre-scanned
+    }
+    return { trimDigits: 2, trimNote: null };
+  }
+
   function applyStockRangesToConfig(
     cfg: FileConfig,
     stock: DlbPortalDrawStock,
@@ -306,6 +334,9 @@ export default function HomePage() {
       to: r.endNo,
     }));
     const newTrim = stock.recommendedTrim;
+    const trimNote = stock.series
+      ? `Auto: DLB Series "${stock.series}" → Trim ${newTrim}`
+      : `Auto: DLB range → Trim ${newTrim}`;
     const nextDrawDate =
       overrideDrawDate && stock.drawDateIso ? stock.drawDateIso : cfg.drawDate;
     const warning = recalcValidationBlocks(newBlocks, newTrim);
@@ -313,6 +344,8 @@ export default function HomePage() {
       ...cfg,
       drawDate: nextDrawDate,
       trimDigits: newTrim,
+      trimNote,
+      trimManuallyEdited: false,
       blocks: newBlocks,
       blockDraftFrom: "",
       blockDraftTo: "",
@@ -499,6 +532,7 @@ export default function HomePage() {
 
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
+      const detectedTrim = await detectTrimConfigFromFile(f);
 
       list.push({
         id: `${f.name}-${i}-${now}`,
@@ -507,7 +541,9 @@ export default function HomePage() {
         gameId: "",
         drawDate: selectedDate,
 
-        trimDigits: 2, // default
+        trimDigits: detectedTrim.trimDigits,
+        trimNote: detectedTrim.trimNote,
+        trimManuallyEdited: false,
 
         autoDetectedGameId: null,
         autoDetectNote: null,
@@ -735,13 +771,16 @@ export default function HomePage() {
           const blob = await res.blob();
           
           const file = new File([blob], u.fileName, { type: blob.type || "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+          const detectedTrim = await detectTrimConfigFromFile(file);
 
           list.push({
             id: `${file.name}-${index}-${now}`,
             file: file,
             gameId: u.gameId || "", 
             drawDate: selectedDate,
-            trimDigits: 2,
+            trimDigits: detectedTrim.trimDigits,
+            trimNote: detectedTrim.trimNote,
+            trimManuallyEdited: false,
             autoDetectedGameId: null,
             autoDetectNote: null,
             autoDetectStatus: "not_found",
@@ -791,13 +830,16 @@ export default function HomePage() {
       const blob = await res.blob();
       
       const file = new File([blob], u.fileName, { type: blob.type || "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+      const detectedTrim = await detectTrimConfigFromFile(file);
 
       const newConfig: FileConfig = {
         id: `${file.name}-1-${now}`,
         file: file,
         gameId: u.gameId || "", 
         drawDate: selectedDate,
-        trimDigits: 2,
+        trimDigits: detectedTrim.trimDigits,
+        trimNote: detectedTrim.trimNote,
+        trimManuallyEdited: false,
         autoDetectedGameId: null,
         autoDetectNote: null,
         autoDetectStatus: "not_found",
@@ -1574,9 +1616,22 @@ export default function HomePage() {
                           </p>
                         </div>
                         <div>
-                          <label className="block text-xs mb-1 text-gray-700">
-                            Trim prefix digits (ERP + Available blocks)
-                          </label>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <label className="block text-xs text-gray-700">
+                              Trim prefix digits (ERP + Available blocks)
+                            </label>
+                            {cfg.trimNote && (
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-medium ${
+                                  cfg.trimManuallyEdited
+                                    ? "bg-gray-100 text-gray-700"
+                                    : "bg-emerald-100 text-emerald-800"
+                                }`}
+                              >
+                                {cfg.trimNote}
+                              </span>
+                            )}
+                          </div>
                           <input
                             type="number"
                             min={1}
@@ -1588,6 +1643,8 @@ export default function HomePage() {
                               updateFileConfig(cfg.id, (old) => ({
                                 ...old,
                                 trimDigits: Math.trunc(v),
+                                trimNote: "Manual override",
+                                trimManuallyEdited: true,
                               }));
                             }}
                             className="w-full rounded border border-gray-300 px-2 py-1 text-sm bg-white"
@@ -1802,14 +1859,23 @@ export default function HomePage() {
                               <input
                                 type="text"
                                 value={b.from}
-                                onChange={(e) =>
-                                  updateFileConfig(cfg.id, (old) => ({
-                                    ...old,
-                                    blocks: old.blocks.map((bb) =>
-                                      bb.id === b.id ? { ...bb, from: e.target.value } : bb
-                                    ),
-                                  }))
-                                }
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  updateFileConfig(cfg.id, (old) => {
+                                    const detected =
+                                      !old.trimManuallyEdited && idx === 0
+                                        ? detectTrimFromBarcode(val)
+                                        : null;
+                                    return {
+                                      ...old,
+                                      trimDigits: detected ? detected.trim : old.trimDigits,
+                                      trimNote: detected ? detected.note : old.trimNote,
+                                      blocks: old.blocks.map((bb) =>
+                                        bb.id === b.id ? { ...bb, from: val } : bb
+                                      ),
+                                    };
+                                  });
+                                }}
                                 className="flex-1 rounded border border-gray-300 px-2 py-1 text-xs bg-white"
                                 placeholder="FROM barcode"
                               />

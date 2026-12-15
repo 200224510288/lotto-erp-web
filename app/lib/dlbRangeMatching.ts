@@ -76,3 +76,34 @@ export function blocksMatchRanges(
       b.to.trim() === ranges[idx].endNo.trim()
   );
 }
+
+export function detectTrimFromBarcode(
+  raw: string | number | null | undefined
+): { trim: 1 | 2; note: string } | null {
+  if (raw == null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed || !/^\d{8,9}$/.test(trimmed)) return null;
+
+  if (trimmed.startsWith("0")) {
+    return { trim: 1, note: "Auto: starts with 0 → Trim 1" };
+  }
+  if (trimmed.length === 8) {
+    return { trim: 1, note: "Auto: 8-digit barcode (0-series) → Trim 1" };
+  }
+  return { trim: 2, note: "Auto: 2-digit series prefix → Trim 2" };
+}
+
+export function detectTrimFromErpRows(
+  rows: unknown[][]
+): { trim: 1 | 2; note: string } | null {
+  if (!Array.isArray(rows)) return null;
+  for (let r = 0; r < Math.min(rows.length, 40); r++) {
+    const row = rows[r];
+    if (!Array.isArray(row)) continue;
+    for (const cell of row) {
+      const detected = detectTrimFromBarcode(cell as string | number | null);
+      if (detected) return detected;
+    }
+  }
+  return null;
+}

@@ -10,6 +10,8 @@ import {
 } from "../app/lib/dlbPortalRanges";
 import {
   blocksMatchRanges,
+  detectTrimFromBarcode,
+  detectTrimFromErpRows,
   findMatchingDlbDraw,
   findMatchingDlbGameStock,
   hasEmptyBlocks,
@@ -38,8 +40,25 @@ async function run() {
   assert.equal(normalizeDlbDateToIso("invalid"), "");
 
   assert.equal(computeRecommendedTrim("17", "171500576"), 2);
+  assert.equal(computeRecommendedTrim("47", "470900001"), 2);
   assert.equal(computeRecommendedTrim("05", "051500476"), 1);
   assert.equal(computeRecommendedTrim("09", "090901876"), 1);
+  assert.equal(computeRecommendedTrim("0", "01500476"), 1);
+  assert.equal(computeRecommendedTrim("5", "51500476"), 1);
+
+  assert.equal(detectTrimFromBarcode("051500476")?.trim, 1);
+  assert.equal(detectTrimFromBarcode("51500476")?.trim, 1);
+  assert.equal(detectTrimFromBarcode("470900001")?.trim, 2);
+  assert.equal(detectTrimFromBarcode("118350326")?.trim, 2);
+  assert.equal(detectTrimFromBarcode("30520"), null);
+  assert.equal(
+    detectTrimFromErpRows([["NAME", "FROM", "TO"], ["30520", "051500476", "051501650"]])?.trim,
+    1
+  );
+  assert.equal(
+    detectTrimFromErpRows([["NAME", "FROM", "TO"], ["30520", "470900001", "470902850"]])?.trim,
+    2
+  );
 
   // Verify erpTransformer compatibility for both 9-digit and leading-zero series
   const asaTrimmed = trimBarcodeNumber(toNumber("171500576")!, computeRecommendedTrim("17", "171500576"));
