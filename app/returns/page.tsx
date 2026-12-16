@@ -33,6 +33,7 @@ import {
 
 import MasterDealerEditor from "../components/MasterDealerEditor";
 import DealerAliasEditor from "../components/DealerAliasEditor";
+import DlbVerifyResultRows from "../components/DlbVerifyResultRows";
 
 import {
   ReturnUploadedFileRecord,
@@ -43,6 +44,15 @@ import {
 } from "../lib/returnUploadService";
 import { listUploadedFilesByDate } from "../lib/uploadService";
 import { validateFileData } from "../lib/fileValidation";
+import { getDealerAliases, getMasterDealerCode } from "../lib/dealerConfig";
+import {
+  DlbGameReportData,
+  ErpRangeRow,
+  GameReconciliationResult,
+  parseErpReturnSheetRows,
+  parseErpSalesSheetRows,
+  reconcileGameAgainstDlbReport,
+} from "../lib/dlbReconciliation";
 
 // ✅ auto game select (same as Sales page)
 import {
@@ -247,6 +257,14 @@ export default function ReturnsPage() {
   const [isSavingThresholds, setIsSavingThresholds] = useState<boolean>(false);
   const [thresholdSaveSuccess, setThresholdSaveSuccess] = useState<boolean>(false);
   const saveThresholdTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  // DLB Portal Close-Draw Verification state (online.dlb.lk vs Firebase Sales & Return files)
+  const [dlbVerifyLoading, setDlbVerifyLoading] = useState<boolean>(false);
+  const [dlbVerifyError, setDlbVerifyError] = useState<string | null>(null);
+  const [dlbVerifyFetchedAt, setDlbVerifyFetchedAt] = useState<string | null>(null);
+  const [dlbVerifyDate, setDlbVerifyDate] = useState<string | null>(null);
+  const [dlbVerifyResults, setDlbVerifyResults] = useState<GameReconciliationResult[]>([]);
+  const [expandedVerifyGames, setExpandedVerifyGames] = useState<Record<string, boolean>>({});
 
   // Sync input text when selected lottery changes or cloud config arrives
   useEffect(() => {
@@ -601,6 +619,10 @@ export default function ReturnsPage() {
     }
     void loadUploads(v);
     void loadSalesForDate(v);
+    setDlbVerifyResults([]);
+    setDlbVerifyError(null);
+    setDlbVerifyDate(null);
+    setExpandedVerifyGames({});
 
     setFileConfigs((prev) =>
       applyAutoDetection(
@@ -612,6 +634,141 @@ export default function ReturnsPage() {
         }))
       )
     );
+  }
+
+  async function handleVerifyAgainstDlbPortal(targetGameId?: string) {
+    if (!businessDate) return;
+    setDlbVerifyLoading(true);
+    setDlbVerifyError(null);
+    try {
+      const apiUrl = `/api/dlb-verify-close-sales?date=${encodeURIComponent(businessDate)}${
+        targetGameId ? `&game=${encodeURIComponent(targetGameId)}` : ""
+      }`;
+
+      const [dlbRes, masterCode, aliases, returnList, salesList] = await Promise.all([
+        fetch(apiUrl, { cache: "no-store" }).then(async (r) => {
+          const j = await r.json();
+          if (!r.ok || !j?.ok) {
+            throw new Error(j?.error || `DLB verify API returned HTTP ${r.status}`);
+          }
+          return j as { ok: true; date: string; fetchedAt: string; games: DlbGameReportData[] };
+        }),
+        getMasterDealerCode(),
+        getDealerAliases(),
+        uploads.length > 0 ? Promise.resolve(uploads) : listReturnUploadedFilesByDate(businessDate),
+        listUploadedFilesByDate(businessDate),
+      ]);
+
+      const resolveGameKey = (gameId?: string | null, fileName?: string | null): string => {
+        const direct = (gameId || "").trim().toUpperCase();
+        if (direct) return direct;
+        if (fileName) {
+          const s = suggestGameFromFileName(fileName, businessDate);
+          if (s.status === "ok" && s.official) return s.official.trim().toUpperCase();
+        }
+        return "";
+      };
+
+      const fetchSheetRowsFromUrl = async (downloadUrl: string, fileName: string): Promise<unknown[][]> => {
+        const proxyUrl = `/api/proxy?url=${encodeURIComponent(downloadUrl)}`;
+        const res = await fetch(proxyUrl);
+        if (!res.ok) throw new Error(`Failed to load ${fileName}`);
+        const blob = await res.blob();
+        const ab = await blob.arrayBuffer();
+        const wb = XLSX.read(ab, { type: "array" });
+        const sheet = wb.Sheets[wb.SheetNames[0]];
+        return XLSX.utils.sheet_to_json(sheet, { header: 1, raw: false }) as unknown[][];
+      };
+
+      // Group parsed ERP Return & Sales ranges by official Game ID
+      const returnsByGame = new Map<string, { rows: ErpRangeRow[]; names: string[] }>();
+      const salesByGameMap = new Map<string, { rows: ErpRangeRow[]; names: string[] }>();
+
+      const dlbTargetCodes = new Set(dlbRes.games.map((g) => g.gameId.toUpperCase()));
+
+      await Promise.all([
+        ...returnList.map(async (u) => {
+          const key = resolveGameKey(u.gameId, u.fileName);
+          if (!key || !dlbTargetCodes.has(key) || !u.downloadUrl) return;
+          const sheetRows = await fetchSheetRowsFromUrl(u.downloadUrl, u.fileName);
+          const parsed = parseErpReturnSheetRows(sheetRows, masterCode, aliases);
+          const cur = returnsByGame.get(key) || { rows: [], names: [] };
+          cur.rows.push(...parsed);
+          cur.names.push(u.fileName);
+          returnsByGame.set(key, cur);
+        }),
+        ...salesList.map(async (u) => {
+          const key = resolveGameKey(u.gameId, u.fileName);
+          if (!key || !dlbTargetCodes.has(key) || !u.downloadUrl) return;
+          const sheetRows = await fetchSheetRowsFromUrl(u.downloadUrl, u.fileName);
+          const parsed = parseErpSalesSheetRows(sheetRows, masterCode, aliases);
+          const cur = salesByGameMap.get(key) || { rows: [], names: [] };
+          cur.rows.push(...parsed);
+          cur.names.push(u.fileName);
+          salesByGameMap.set(key, cur);
+        }),
+      ]);
+
+      // Fallback to unsaved local return fileConfigs if not in Firebase yet
+      for (const cfg of fileConfigs) {
+        const key = resolveGameKey(cfg.gameId, cfg.file.name);
+        if (!key || !dlbTargetCodes.has(key) || returnsByGame.has(key)) continue;
+        const ab = await cfg.file.arrayBuffer();
+        const wb = XLSX.read(ab, { type: "array" });
+        const sheetRows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {
+          header: 1,
+          raw: false,
+        }) as unknown[][];
+        const parsed = parseErpReturnSheetRows(sheetRows, masterCode, aliases);
+        returnsByGame.set(key, { rows: parsed, names: [`${cfg.file.name} (local)`] });
+      }
+
+      const reconciled = dlbRes.games.map((dlbGame) => {
+        const sEntry = salesByGameMap.get(dlbGame.gameId);
+        const rEntry = returnsByGame.get(dlbGame.gameId);
+        return reconcileGameAgainstDlbReport({
+          dlbGame,
+          salesRows: sEntry?.rows || [],
+          returnRows: rEntry?.rows || [],
+          hasSalesFile: Boolean(sEntry),
+          hasReturnFile: Boolean(rEntry),
+          salesFileName: sEntry?.names.join(", "),
+          returnFileName: rEntry?.names.join(", "),
+          masterCode,
+          aliases,
+        });
+      });
+
+      if (targetGameId && dlbVerifyResults.length > 0) {
+        const updatedSingle = reconciled[0];
+        if (updatedSingle) {
+          setDlbVerifyResults((prev) =>
+            prev.map((item) => (item.gameId === updatedSingle.gameId ? updatedSingle : item))
+          );
+          if (updatedSingle.summaryStatus === "MISMATCH" || updatedSingle.summaryStatus === "OVERLAP_ONLY") {
+            setExpandedVerifyGames((prev) => ({ ...prev, [updatedSingle.gameId]: true }));
+          }
+        }
+      } else {
+        setDlbVerifyResults(reconciled);
+        const autoExpand: Record<string, boolean> = {};
+        for (const r of reconciled) {
+          if (r.summaryStatus === "MISMATCH" || r.summaryStatus === "OVERLAP_ONLY") {
+            autoExpand[r.gameId] = true;
+          }
+        }
+        setExpandedVerifyGames(autoExpand);
+      }
+
+      setDlbVerifyFetchedAt(dlbRes.fetchedAt);
+      setDlbVerifyDate(dlbRes.date);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to verify Close Draw Sales against online.dlb.lk.";
+      setDlbVerifyError(msg);
+    } finally {
+      setDlbVerifyLoading(false);
+    }
   }
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
@@ -1389,6 +1546,149 @@ export default function ReturnsPage() {
               </div>
             )}
           </div>
+        </section>
+
+        {/* =============================================================
+            DLB CLOSE DRAW SALES & RETURN BARCODE VERIFICATION
+           ============================================================= */}
+        <section className="rounded-xl border border-sky-200 bg-white p-4 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-sky-700" />
+                <span className="text-sm font-bold text-gray-900">
+                  Verify Close Draw Sales &amp; Returns (online.dlb.lk)
+                </span>
+                {dlbVerifyDate && dlbVerifyResults.length > 0 && (() => {
+                  const matchedCount = dlbVerifyResults.filter((r) => r.summaryStatus === "MATCHED").length;
+                  const mismatchCount = dlbVerifyResults.filter((r) => r.summaryStatus === "MISMATCH").length;
+                  const overlapCount = dlbVerifyResults.filter((r) => r.summaryStatus === "OVERLAP_ONLY").length;
+                  return (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                        ✓ {matchedCount}/{dlbVerifyResults.length} Matched
+                      </span>
+                      {mismatchCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200 font-bold">
+                          ⚠ {mismatchCount} Mismatch
+                        </span>
+                      )}
+                      {overlapCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                          ⚠ {overlapCount} Sales Overlap
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+              <p className="text-[11px] text-gray-600 mt-0.5">
+                Automatically compares every ticket barcode in DLB&apos;s{" "}
+                <b>DistributorStock</b> PDF reports against your uploaded Return &amp; Sales Excel files for{" "}
+                <b>{businessDate}</b> to catch wrong barcode entries before penalties occur.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <a
+                href="https://online.dlb.lk/DistributorStockManage/CloseDrawSales"
+                target="_blank"
+                rel="noreferrer"
+                className="px-2.5 py-1.5 rounded-lg border border-gray-300 bg-gray-50 hover:bg-gray-100 text-gray-700 text-xs font-medium"
+              >
+                Open CloseDrawSales ↗
+              </a>
+              <button
+                type="button"
+                onClick={() => void handleVerifyAgainstDlbPortal()}
+                disabled={dlbVerifyLoading}
+                className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${dlbVerifyLoading ? "animate-spin" : ""}`} />
+                <span>
+                  {dlbVerifyLoading
+                    ? "Verifying all games…"
+                    : dlbVerifyResults.length > 0
+                      ? "Re-verify All Games"
+                      : "Verify All Games vs DLB"}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {dlbVerifyError && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{dlbVerifyError}</span>
+            </div>
+          )}
+
+          {dlbVerifyLoading && dlbVerifyResults.length === 0 && (
+            <div className="rounded-lg border border-sky-100 bg-sky-50 px-3 py-3 text-xs text-sky-800">
+              Logging into <b>online.dlb.lk</b>, downloading DistributorStock PDF reports for <b>{businessDate}</b>, and reconciling all ticket barcodes… (usually 5–12 seconds)
+            </div>
+          )}
+
+          {dlbVerifyResults.length > 0 && (
+            <div className="space-y-2">
+              {dlbVerifyFetchedAt && (
+                <div className="text-[10px] text-gray-500">
+                  Verified for draw <b>{dlbVerifyDate}</b> at{" "}
+                  {new Date(dlbVerifyFetchedAt).toLocaleTimeString()}
+                </div>
+              )}
+              <div className="overflow-x-auto border border-gray-200 rounded-lg">
+                <table className="min-w-full text-[11px]">
+                  <thead className="bg-slate-100 text-slate-700">
+                    <tr>
+                      <th className="px-2.5 py-2 text-left font-semibold">Game</th>
+                      <th className="px-2.5 py-2 text-center font-semibold">DLB Status</th>
+                      <th className="px-2.5 py-2 text-right font-semibold">Ordered / Sold / Unsold</th>
+                      <th className="px-2.5 py-2 text-center font-semibold">Return File vs DLB Unsold</th>
+                      <th className="px-2.5 py-2 text-center font-semibold">Sales File vs DLB Sales</th>
+                      <th className="px-2.5 py-2 text-center font-semibold">Verification</th>
+                      <th className="px-2.5 py-2 text-center font-semibold">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-200 bg-white">
+                    {dlbVerifyResults.map((res) => {
+                      const isExpanded = Boolean(expandedVerifyGames[res.gameId]);
+                      const hasDetails =
+                        res.returnDiscrepancies.length > 0 ||
+                        res.salesDiscrepancies.length > 0 ||
+                        res.erpOverlapWarnings.length > 0 ||
+                        res.stockErrors.length > 0 ||
+                        Boolean(res.pdfError);
+
+                      const returnMismatchQty = res.returnDiscrepancies.reduce((s, d) => s + d.qty, 0);
+                      const salesMismatchQty = res.salesDiscrepancies.reduce((s, d) => s + d.qty, 0);
+                      const overlapQty = res.erpOverlapWarnings.reduce((s, d) => s + d.qty, 0);
+
+                      return (
+                        <DlbVerifyResultRows
+                          key={res.gameId}
+                          res={res}
+                          isExpanded={isExpanded}
+                          hasDetails={hasDetails}
+                          returnMismatchQty={returnMismatchQty}
+                          salesMismatchQty={salesMismatchQty}
+                          overlapQty={overlapQty}
+                          onToggleExpand={() =>
+                            setExpandedVerifyGames((prev) => ({
+                              ...prev,
+                              [res.gameId]: !prev[res.gameId],
+                            }))
+                          }
+                          onReverify={() => void handleVerifyAgainstDlbPortal(res.gameId)}
+                          loading={dlbVerifyLoading}
+                        />
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* =============================================================

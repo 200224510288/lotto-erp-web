@@ -102,9 +102,10 @@ class CookieJar {
   }
 }
 
-type HttpsResult = {
+export type DlbHttpsResult = {
   statusCode: number;
   headers: Record<string, string | string[] | undefined>;
+  bodyBuffer: Buffer;
   body: string;
   usedIp: string;
 };
@@ -118,7 +119,7 @@ function requestSingleIp(
     body?: string;
     timeoutMs?: number;
   }
-): Promise<HttpsResult> {
+): Promise<DlbHttpsResult> {
   return new Promise((resolve, reject) => {
     const method = options.method || "GET";
     const headers: Record<string, string> = {
@@ -146,10 +147,12 @@ function requestSingleIp(
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
+          const bodyBuffer = Buffer.concat(chunks);
           resolve({
             statusCode: res.statusCode ?? 0,
             headers: res.headers,
-            body: Buffer.concat(chunks).toString("utf8"),
+            bodyBuffer,
+            body: bodyBuffer.toString("utf8"),
             usedIp: ip,
           });
         });
@@ -196,8 +199,9 @@ async function dlbHttpsRequest(
     headers?: Record<string, string>;
     body?: string;
     preferredIp?: string;
+    timeoutMs?: number;
   } = {}
-): Promise<HttpsResult> {
+): Promise<DlbHttpsResult> {
   const ips = await resolveDlbIps(options.preferredIp);
   if (ips.length === 0) {
     throw new Error(`[${step}] DNS lookup returned no IPv4 addresses for ${DLB_HOST}.`);
@@ -470,4 +474,62 @@ export async function fetchDlbPortalStocks(options?: {
 
   globalCache.__dlbPortalInFlight = promise;
   return promise;
+}
+
+export async function getOrCreateDlbSession(forceRefresh = false): Promise<CachedSession> {
+  const userId = process.env.DLB_PORTAL_USER?.trim();
+  const password = process.env.DLB_PORTAL_PASSWORD?.trim();
+  const overrideLocId = process.env.DLB_PORTAL_LOC?.trim();
+
+  if (!userId || !password) {
+    throw new Error(
+      "MISSING_CREDENTIALS: DLB_PORTAL_USER and DLB_PORTAL_PASSWORD must be configured on the server."
+    );
+  }
+
+  let session = globalCache.__dlbPortalSession;
+  if (!session || session.expiresAt <= Date.now() || forceRefresh) {
+    session = await createAuthenticatedSession(userId, password, overrideLocId);
+    globalCache.__dlbPortalSession = session;
+  }
+  return session;
+}
+
+export async function fetchWithDlbPortalSession(
+  step: string,
+  path: string,
+  options: {
+    accept?: string;
+    timeoutMs?: number;
+  } = {}
+): Promise<DlbHttpsResult> {
+  let session = await getOrCreateDlbSession(false);
+
+  const call = (s: CachedSession) =>
+    dlbHttpsRequest(step, path, {
+      preferredIp: s.preferredIp,
+      timeoutMs: options.timeoutMs,
+      headers: {
+        Accept: options.accept || "*/*",
+        Cookie: s.cookieHeader,
+      },
+    });
+
+  let res = await call(session);
+  const ct = Array.isArray(res.headers["content-type"])
+    ? res.headers["content-type"].join(";")
+    : res.headers["content-type"] || "";
+  const redirectedToLogin =
+    res.statusCode === 302 ||
+    res.statusCode === 401 ||
+    res.statusCode === 403 ||
+    (ct.toLowerCase().includes("text/html") &&
+      (res.body.includes("/Account/Login") || res.body.includes("Enter Your Credentials To Login")));
+
+  if (redirectedToLogin) {
+    session = await getOrCreateDlbSession(true);
+    res = await call(session);
+  }
+
+  return res;
 }
