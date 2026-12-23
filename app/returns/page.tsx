@@ -1263,6 +1263,13 @@ export default function ReturnsPage() {
           <div className="flex flex-col items-end gap-2 shrink-0">
             {/* Primary Navigation Row */}
             <div className="flex items-center gap-2">
+              <a
+                href="ms-powerautomate:/console/flow/run?environmentid=one-drive-environment-Id&workflowid=2bd2cee4-077c-428e-b677-238e97b2d44f&source=Other"
+                className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow cursor-pointer"
+                title="Launch Returns Power Automate Desktop flow"
+              >
+                ▶ Run Power Automate
+              </a>
               <Link
                 href="/"
                 className="px-3 py-1.5 rounded bg-gray-700 hover:bg-gray-800 text-white text-xs font-medium shadow"
