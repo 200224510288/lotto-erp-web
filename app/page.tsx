@@ -1165,6 +1165,15 @@ export default function HomePage() {
               >
                 <span>▶ Run Power Automate</span>
               </a>
+
+              {/* Mobile Admin Monitor PWA */}
+              <Link
+                href="/admin-monitor"
+                className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold shadow-xs transition-colors flex items-center gap-1.5"
+                title="Open iPhone Admin Monitor & Push Notifications"
+              >
+                <span>📱 Admin Monitor</span>
+              </Link>
             </div>
           </div>
         </section>
