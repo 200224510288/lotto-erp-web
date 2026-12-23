@@ -1156,6 +1156,15 @@ export default function HomePage() {
               >
                 <span>Scan Balancing</span>
               </Link>
+
+              {/* Run Power Automate Desktop Flow */}
+              <a
+                href="ms-powerautomate:/console/flow/run?environmentid=one-drive-environment-Id&workflowid=7224cbc6-ba0a-4549-9b25-43964e9f7e64&source=Other"
+                className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                title="Launch Power Automate Desktop flow"
+              >
+                <span>▶ Run Power Automate</span>
+              </a>
             </div>
           </div>
         </section>
