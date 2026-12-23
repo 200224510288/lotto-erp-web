@@ -8,8 +8,8 @@ export default function manifest(): MetadataRoute.Manifest {
     start_url: "/admin-monitor",
     scope: "/",
     display: "standalone",
-    background_color: "#0f172a",
-    theme_color: "#0f172a",
+    background_color: "#f2f2f7",
+    theme_color: "#f2f2f7",
     icons: [
       {
         src: "/icons/icon-192.png",
